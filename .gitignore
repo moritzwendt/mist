@@ -23,3 +23,8 @@ proc_emulator.dylib
 .DS_Store
 *.swp
 *.log
+
+/devdocs/
+/CLAUDE.md
+/CLAUDE.local.md
+/.claude/
