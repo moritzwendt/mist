@@ -721,11 +721,15 @@ class GameLibrary: ObservableObject {
     // the legacy OLD/ CLI path) — whichever is present gets cleaned up.
     func uninstallSteamGame(_ game: Game) {
         let fm = FileManager.default
-        try? fm.removeItem(atPath: game.installDir)
         MistManifest.remove(appid: game.id, steamAppsDir: steamAppsDir)
         let acf = steamAppsDir.appendingPathComponent("appmanifest_\(game.id).acf")
         try? fm.removeItem(at: acf)
+        let folder = game.installDir
         scan()
+        guard !folder.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async {
+            try? FileManager.default.removeItem(atPath: folder)
+        }
     }
 
     private func scanEpicGames() -> [Game] {
