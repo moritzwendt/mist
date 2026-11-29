@@ -2698,14 +2698,14 @@ final class DownloadManager: ObservableObject {
 
     func enqueue(game: Game, folder: URL, size: InstallSize?) {
         guard !queue.contains(where: { $0.id == game.id && $0.pubfileID == nil }) else { return }
-        let target = game.source == .epic ? folder : folder.appendingPathComponent(wineSafeDirName(game.name))
+        let target = game.source == .epic ? folder : steamTarget(for: game, in: folder)
         let cover = game.imageURL.isEmpty ? SteamLibraryService.coverURL(forAppID: game.id) : game.imageURL
         var item = DownloadQueueItem(id: game.id, appid: game.id, name: game.name, pubfileID: nil,
                                      coverURL: URL(string: cover))
         item.source = game.source
         item.folder = target.path
         item.size = size
-        if game.source != .epic, Self.ownsFolder(target) { item.cleanupPath = target.path }
+        if game.source != .epic, Self.isAbsentOrEmpty(target) { item.cleanupPath = target.path }
         queue.append(item)
         persist()
         processQueueIfIdle()
@@ -2728,7 +2728,7 @@ final class DownloadManager: ObservableObject {
         var item = DownloadQueueItem(id: id, appid: appid, name: "\(gameName) Workshop item \(pubfileID)",
                                      pubfileID: pubfileID, coverURL: nil)
         item.folder = target.path
-        if Self.ownsFolder(target) { item.cleanupPath = target.path }
+        if Self.isAbsentOrEmpty(target) { item.cleanupPath = target.path }
         queue.append(item)
         persist()
         processQueueIfIdle()
@@ -3025,7 +3025,7 @@ final class DownloadManager: ObservableObject {
             queue[idx].bytesPerSecond = speed * 1_048_576
         } else if let path = Self.capture(Self.epicPathRegex, in: line) {
             let target = URL(fileURLWithPath: path.trimmingCharacters(in: .whitespaces))
-            if queue[idx].cleanupPath == nil, Self.ownsFolder(target),
+            if queue[idx].cleanupPath == nil, Self.isAbsentOrEmpty(target),
                target.path.hasPrefix(queue[idx].folder + "/") {
                 queue[idx].cleanupPath = target.path
                 persist()
@@ -3139,7 +3139,7 @@ final class DownloadManager: ObservableObject {
         if activeID == id { activeID = nil }
         queue.removeAll { $0.id == id }
         persist()
-        Self.removeLeftovers(of: item, after: running)
+        Self.removeLeftovers(of: item, after: running, steamAppsDir: steamAppsDir)
         processQueueIfIdle()
     }
 
@@ -3199,24 +3199,51 @@ final class DownloadManager: ObservableObject {
         return String(decoding: data, as: UTF8.self).split(separator: "\n").compactMap { pid_t($0) }
     }
 
-    private static func removeLeftovers(of item: DownloadQueueItem, after running: Process?) {
+    private static func removeLeftovers(of item: DownloadQueueItem, after running: Process?, steamAppsDir: URL) {
         let resumeFile = item.source == .epic
             ? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/legendary/tmp/\(item.appid).resume")
             : nil
         guard item.cleanupPath != nil || resumeFile != nil else { return }
         DispatchQueue.global(qos: .utility).async {
             running?.waitUntilExit()
-            if let path = item.cleanupPath { try? FileManager.default.removeItem(atPath: path) }
+            if let path = item.cleanupPath, isDisposable(path, of: item, steamAppsDir: steamAppsDir) {
+                try? FileManager.default.removeItem(atPath: path)
+            }
             if let resumeFile { try? FileManager.default.removeItem(at: resumeFile) }
         }
     }
 
-    private static func ownsFolder(_ url: URL) -> Bool {
+    private static func isDisposable(_ path: String, of item: DownloadQueueItem, steamAppsDir: URL) -> Bool {
+        let target = URL(fileURLWithPath: path).standardizedFileURL.path
+        let parent = URL(fileURLWithPath: item.folder).standardizedFileURL.path
+        let insideDownload = target == parent || target.hasPrefix(parent + "/")
+        let claimed = MistManifest.load(steamAppsDir: steamAppsDir).contains {
+            URL(fileURLWithPath: $0.installDir).standardizedFileURL.path == target
+        }
+        return insideDownload && !claimed && target.split(separator: "/").count > 2
+    }
+
+    private static func isAbsentOrEmpty(_ url: URL) -> Bool {
         let fm = FileManager.default
         guard fm.fileExists(atPath: url.path) else { return true }
-        let marker = url.appendingPathComponent(".DepotDownloader").path
         let contents = (try? fm.contentsOfDirectory(atPath: url.path)) ?? []
-        return contents.isEmpty || fm.fileExists(atPath: marker)
+        return contents.allSatisfy { $0 == ".DS_Store" }
+    }
+
+    private func steamTarget(for game: Game, in folder: URL) -> URL {
+        let fm = FileManager.default
+        let preferred = folder.appendingPathComponent(wineSafeDirName(game.name))
+        guard !Self.isAbsentOrEmpty(preferred) else { return preferred }
+        let claim = MistManifest.load(steamAppsDir: steamAppsDir).first {
+            URL(fileURLWithPath: $0.installDir).standardizedFileURL.path == preferred.standardizedFileURL.path
+        }
+        if let claim { return claim.appid == game.id ? preferred : uniqueTarget(for: game, in: folder) }
+        let earlierDownload = fm.fileExists(atPath: preferred.appendingPathComponent(".DepotDownloader").path)
+        return earlierDownload ? preferred : uniqueTarget(for: game, in: folder)
+    }
+
+    private func uniqueTarget(for game: Game, in folder: URL) -> URL {
+        folder.appendingPathComponent(wineSafeDirName("\(game.name) \(game.id)"))
     }
 
     private static func problemWithSteamInstall(_ item: DownloadQueueItem, at folder: URL) -> String? {
