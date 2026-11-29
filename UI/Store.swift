@@ -6,7 +6,7 @@ final class MistStore: ObservableObject {
     let processManager: ProcessManager
     let setup: SetupManager
     let steamAuth: SteamAuthManager
-    let downloads: SteamDownloadManager
+    let downloads: DownloadManager
     let gamepad: GamepadNavigator
     let updater: UpdateManager
 
@@ -16,7 +16,7 @@ final class MistStore: ObservableObject {
         processManager = ProcessManager(library: library)
         setup = SetupManager()
         steamAuth = SteamAuthManager()
-        downloads = SteamDownloadManager(steamAppsDir: library.steamAppsDir)
+        downloads = DownloadManager(steamAppsDir: library.steamAppsDir)
         gamepad = GamepadNavigator()
         updater = UpdateManager()
     }

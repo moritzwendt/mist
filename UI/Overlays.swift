@@ -535,6 +535,90 @@ struct WebViewBridge: NSViewRepresentable {
     }
 }
 
+struct InstallSheet: View {
+    let game: Game
+    let onInstall: (URL, InstallSize?) -> Void
+    let onCancel: () -> Void
+
+    @State private var folder: URL
+    @State private var size: InstallSize?
+    @State private var measuring = true
+    @State private var available: Int64?
+
+    init(game: Game, onInstall: @escaping (URL, InstallSize?) -> Void, onCancel: @escaping () -> Void) {
+        self.game = game
+        self.onInstall = onInstall
+        self.onCancel = onCancel
+        _folder = State(initialValue: InstallLocation.folder(for: game.source))
+    }
+
+    private var writable: Bool { InstallLocation.isWritable(folder) }
+
+    private var tooLarge: Bool {
+        guard let size, let available else { return false }
+        return size.total > available
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            Text(game.name)
+                .textStyle(.page)
+                .lineLimit(2)
+                .minimumScaleFactor(0.6)
+            VStack(alignment: .leading, spacing: 0) {
+                LineRow(title: "Location", value: InstallSheet.display(folder)) {
+                    Button("Change…", action: chooseFolder).buttonStyle(.textual)
+                }
+                LineRow(title: "Size", value: measuring ? "Calculating" : size.map { Format.bytes($0.total) } ?? "Unknown")
+                LineRow(title: "Available", value: available.map(Format.bytes) ?? "Unknown")
+            }
+            if !writable {
+                Text("Mist can't write to this location.").textStyle(.meta, Theme.alert)
+            } else if tooLarge {
+                Text("Not enough space at this location.").textStyle(.meta, Theme.alert)
+            }
+            HStack(spacing: 10) {
+                Spacer()
+                Button("Cancel", action: onCancel)
+                    .buttonStyle(.outline)
+                    .keyboardShortcut(.cancelAction)
+                Button("Install") { onInstall(folder, size) }
+                    .buttonStyle(.solid)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!writable || tooLarge)
+            }
+        }
+        .padding(32)
+        .frame(width: 560)
+        .background(Theme.ink)
+        .task {
+            available = InstallLocation.availableBytes(at: folder)
+            size = await DownloadManager.measure(game)
+            measuring = false
+        }
+    }
+
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        panel.directoryURL = FileManager.default.fileExists(atPath: folder.path) ? folder : folder.deletingLastPathComponent()
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            folder = url
+            available = InstallLocation.availableBytes(at: url)
+        }
+    }
+
+    static func display(_ url: URL) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return url.path.hasPrefix(home) ? "~" + url.path.dropFirst(home.count) : url.path
+    }
+}
+
 struct NameAppSheet: View {
     let pick: ExecutablePick
     let onSave: (String) -> Void

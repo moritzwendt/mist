@@ -167,16 +167,30 @@ struct DownloadStrip: View {
 enum DownloadText {
     static func status(_ item: DownloadQueueItem) -> String {
         switch item.state {
-        case .queued: return "Queued"
+        case .queued: return item.size.map { "Queued   \(Format.bytes($0.total))" } ?? "Queued"
         case .paused: return item.progress.map { "Paused at \(Format.percent($0))" } ?? "Paused"
         case .failed(let message): return message
         case .done: return "Done"
         case .downloading:
-            var parts: [String] = [item.progress.map(Format.percent) ?? "Starting"]
+            guard let progress = item.progress, item.statusText == "Downloading" else {
+                return item.statusText.isEmpty ? "Starting" : item.statusText
+            }
+            var parts: [String] = [Format.percent(progress)]
+            if let done = item.downloadedBytes, let total = item.size?.total {
+                parts.append("\(Format.bytes(done)) of \(Format.bytes(total))")
+            }
             if let speed = item.speedFormatted { parts.append(speed) }
             if let eta = item.etaFormatted { parts.append(eta) }
             return parts.joined(separator: "   ")
         }
+    }
+}
+
+extension DownloadText {
+    static func lines(_ item: DownloadQueueItem) -> String {
+        let parts = status(item).components(separatedBy: "   ")
+        guard item.state == .downloading, parts.count > 2 else { return parts.joined(separator: "   ") }
+        return parts.prefix(2).joined(separator: "   ") + "\n" + parts.dropFirst(2).joined(separator: "   ")
     }
 }
 

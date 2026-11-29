@@ -48,6 +48,7 @@ struct SettingsPage: View {
     @State private var connectingSteam = false
     @State private var connectingEpic = false
     @State private var renderer: D3DMetalProvider?
+    @State private var installLocation = InstallLocation.custom
 
     private var installedBytes: Int64 {
         library.games.filter(\.isInstalled).reduce(0) { $0 + $1.sizeBytes }
@@ -81,6 +82,16 @@ struct SettingsPage: View {
                     }
                 }
                 group("Storage") {
+                    LineRow(title: "Install location", value: installLocation.map(InstallSheet.display) ?? "Default") {
+                        if installLocation != nil {
+                            Button("Use default") {
+                                InstallLocation.custom = nil
+                                installLocation = nil
+                            }
+                            .buttonStyle(.textual)
+                        }
+                        Button("Change…", action: chooseInstallLocation).buttonStyle(.textual)
+                    }
                     LineRow(title: "Games", value: Format.bytes(installedBytes))
                     LineRow(title: "Engine", value: engineBytes.map(Format.bytes) ?? "Measuring")
                     LineRow(title: "Wine", value: library.wineDir.path) {
@@ -142,6 +153,21 @@ struct SettingsPage: View {
             Button("Cancel", role: .cancel) { pendingReset = nil }
         } message: { kind in
             Text(kind.message)
+        }
+    }
+
+    private func chooseInstallLocation() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        panel.directoryURL = installLocation ?? FileManager.default.homeDirectoryForCurrentUser
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            InstallLocation.custom = url
+            installLocation = url
         }
     }
 

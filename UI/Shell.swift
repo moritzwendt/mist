@@ -196,7 +196,7 @@ struct Shell: View {
     @ObservedObject private var processManager: ProcessManager
     @ObservedObject private var setup: SetupManager
     @ObservedObject private var steamAuth: SteamAuthManager
-    @ObservedObject private var downloads: SteamDownloadManager
+    @ObservedObject private var downloads: DownloadManager
     @ObservedObject private var gamepad: GamepadNavigator
     @ObservedObject private var updater: UpdateManager
 
@@ -208,6 +208,7 @@ struct Shell: View {
     @State private var facet: LibraryFacet = .all
     @State private var featuredKey: String?
     @State private var pendingRemoval: Game?
+    @State private var pendingInstall: Game?
     @State private var pendingSwitch: PendingSwitch?
     @State private var pendingPick: ExecutablePick?
     @State private var paletteOpen = false
@@ -251,10 +252,12 @@ struct Shell: View {
             ))
             .modifier(ShellPresentations(
                 pendingRemoval: $pendingRemoval,
+                pendingInstall: $pendingInstall,
                 pendingSwitch: $pendingSwitch,
                 pendingPick: $pendingPick,
                 webPage: $webPage,
                 onRemove: performRemoval,
+                onInstall: startInstall,
                 onSwitch: performSwitch,
                 onSavePick: savePick
             ))
@@ -546,28 +549,30 @@ struct Shell: View {
         refreshOwnedSteamGames()
         configureGamepad()
         updater.checkOnLaunchIfEnabled()
+        downloads.onFinished = handleFinishedDownload
+        downloads.resumeAfterLaunch()
     }
 
     private func install(_ game: Game) {
-        switch game.source {
-        case .epic:
-            processManager.epicInstall(appName: game.id)
-        case .steam:
-            downloads.enqueue(appid: game.id, name: game.name, steamAccountName: steamAuth.accountName,
-                              coverURL: URL(string: SteamLibraryService.coverURL(forAppID: game.id))) {
-                library.scan()
-                withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) { finishedGame = game }
-            }
-        case .custom:
-            break
+        guard game.source != .custom else { return }
+        pendingInstall = game
+    }
+
+    private func startInstall(_ game: Game, folder: URL, size: InstallSize?) {
+        downloads.enqueue(game: game, folder: folder, size: size)
+    }
+
+    private func handleFinishedDownload(_ item: DownloadQueueItem, finalize: @escaping () -> Void) {
+        library.scan {
+            finalize()
+            guard item.pubfileID == nil,
+                  let game = library.games.first(where: { $0.id == item.appid && $0.source == item.source }) else { return }
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) { finishedGame = game }
         }
     }
 
     private func installWorkshopItem(_ pubfileID: String, for game: Game) {
-        downloads.enqueueWorkshopItem(appid: game.id, pubfileID: pubfileID, gameName: game.name,
-                                      steamAccountName: steamAuth.accountName) {
-            library.scan()
-        }
+        downloads.enqueueWorkshopItem(appid: game.id, pubfileID: pubfileID, gameName: game.name)
     }
 
     private func performSwitch(_ pending: PendingSwitch) {
@@ -697,7 +702,7 @@ struct TopBar: View {
     @Binding var query: String
     let searchPrompt: String
     let showsSearch: Bool
-    @ObservedObject var downloads: SteamDownloadManager
+    @ObservedObject var downloads: DownloadManager
     @ObservedObject var processManager: ProcessManager
     let accountName: String?
     let avatarURL: URL?
@@ -709,12 +714,11 @@ struct TopBar: View {
     @State private var showQueue = false
 
     private var summary: DownloadSummary? {
-        let count = downloads.queue.count + (processManager.epicInstalling ? 1 : 0)
+        let count = downloads.queue.count
         guard count > 0 else { return nil }
         if let active = downloads.queue.first(where: { $0.state == .downloading }) {
             return DownloadSummary(title: active.name, progress: active.progress, count: count)
         }
-        if processManager.epicInstalling { return DownloadSummary(title: "Epic install", progress: nil, count: count) }
         return DownloadSummary(title: downloads.queue.first?.name ?? "Downloads", progress: downloads.queue.first?.progress, count: count)
     }
 
@@ -762,7 +766,7 @@ struct TopBar: View {
                     }
                     .buttonStyle(.plain)
                     .popover(isPresented: $showQueue, arrowEdge: .bottom) {
-                        DownloadsPanel(downloads: downloads, processManager: processManager)
+                        DownloadsPanel(downloads: downloads)
                     }
                 }
             }
@@ -886,15 +890,25 @@ private struct ShellLifecycle: ViewModifier {
 
 private struct ShellPresentations: ViewModifier {
     @Binding var pendingRemoval: Game?
+    @Binding var pendingInstall: Game?
     @Binding var pendingSwitch: PendingSwitch?
     @Binding var pendingPick: ExecutablePick?
     @Binding var webPage: WebPage?
     let onRemove: (Game) -> Void
+    let onInstall: (Game, URL, InstallSize?) -> Void
     let onSwitch: (PendingSwitch) -> Void
     let onSavePick: (ExecutablePick, String) -> Void
 
     func body(content: Content) -> some View {
         content
+            .sheet(item: $pendingInstall) { game in
+                InstallSheet(game: game) { folder, size in
+                    pendingInstall = nil
+                    onInstall(game, folder, size)
+                } onCancel: {
+                    pendingInstall = nil
+                }
+            }
             .alert(switchTitle, isPresented: switchBinding, presenting: pendingSwitch) { pending in
                 Button("Stop and play", role: .destructive) {
                     pendingSwitch = nil

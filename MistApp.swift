@@ -229,7 +229,8 @@ enum MistReset {
         let dir = MistEnv.supportDir
         try? fm.removeItem(at: dir.appendingPathComponent("drive_c"))
         for name in ["system.reg", "user.reg", "userdef.reg", ".update-timestamp",
-                     "mist_manifest.json", "steam_session.json", "game_settings.json", "custom_apps.json"] {
+                     "mist_manifest.json", "steam_session.json", "game_settings.json", "custom_apps.json",
+                     "downloads.json"] {
             try? fm.removeItem(at: dir.appendingPathComponent(name))
         }
         try? fm.removeItem(at: dir.appendingPathComponent("tools"))
@@ -547,7 +548,7 @@ class GameLibrary: ObservableObject {
 
     var wineExists: Bool { MistEnv.wineInstalled }
 
-    func scan() {
+    func scan(then completion: (() -> Void)? = nil) {
         isScanning = true
 
         DispatchQueue.global(qos: .userInitiated).async { [self] in
@@ -571,6 +572,7 @@ class GameLibrary: ObservableObject {
                 self.scannedGames = found
                 self.recomputeGames()
                 self.isScanning = false
+                completion?()
             }
         }
     }
@@ -2395,7 +2397,7 @@ struct WorkshopItem: Identifiable {
 }
 
 // Workshop items are tracked purely by scanning steamapps/workshop/content/<appid>/
-// (Steam's own layout — see SteamDownloadManager.installWorkshopItem) rather than a
+// (Steam's own layout — see DownloadManager.installWorkshopItem) rather than a
 // separate manifest, since the folder itself is the source of truth.
 enum MistWorkshop {
     static func installedItems(appid: String, steamAppsDir: URL) -> [WorkshopItem] {
@@ -2482,6 +2484,61 @@ enum DownloadState: Equatable {
     case done
 }
 
+struct InstallSize: Codable, Equatable {
+    var total: Int64
+    var parts: [String: Int64] = [:]
+}
+
+enum InstallLocation {
+    private static let key = "installLocation"
+
+    static var custom: URL? {
+        get { UserDefaults.standard.string(forKey: key).map { URL(fileURLWithPath: $0) } }
+        set {
+            if let newValue {
+                UserDefaults.standard.set(newValue.path, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+    }
+
+    static func builtIn(for source: GameSource) -> URL {
+        switch source {
+        case .epic:
+            return MistEnv.supportDir.appendingPathComponent("drive_c/Epic Games")
+        case .steam, .custom:
+            return MistEnv.supportDir.appendingPathComponent("drive_c/Program Files (x86)/Steam/steamapps/common")
+        }
+    }
+
+    static func folder(for source: GameSource) -> URL {
+        custom ?? builtIn(for: source)
+    }
+
+    static func availableBytes(at url: URL) -> Int64? {
+        guard let existing = nearestExisting(url),
+              let values = try? existing.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+              let bytes = values.volumeAvailableCapacityForImportantUsage else { return nil }
+        return bytes
+    }
+
+    static func isWritable(_ url: URL) -> Bool {
+        guard let existing = nearestExisting(url) else { return false }
+        return FileManager.default.isWritableFile(atPath: existing.path)
+    }
+
+    private static func nearestExisting(_ url: URL) -> URL? {
+        var candidate = url
+        while !FileManager.default.fileExists(atPath: candidate.path) {
+            let parent = candidate.deletingLastPathComponent()
+            if parent.path == candidate.path { return nil }
+            candidate = parent
+        }
+        return candidate
+    }
+}
+
 // A single entry in the download queue — a Steam app or one of its Workshop
 // items. `id` disambiguates the two: a plain appid for the base game, or
 // "appid:pubfileID" for a workshop item, so a game and its own workshop
@@ -2492,11 +2549,20 @@ struct DownloadQueueItem: Identifiable, Equatable {
     var name: String
     let pubfileID: String?
     let coverURL: URL?
+    var source: GameSource = .steam
+    var folder: String = ""
+    var cleanupPath: String? = nil
+    var size: InstallSize? = nil
     var state: DownloadState = .queued
     var progress: Double? = nil
     var statusText: String = ""
     var bytesPerSecond: Double? = nil
     var etaSeconds: Double? = nil
+
+    var downloadedBytes: Int64? {
+        guard let total = size?.total, total > 0, let progress else { return nil }
+        return Int64(Double(total) * progress)
+    }
 
     var speedFormatted: String? {
         guard let bps = bytesPerSecond, bps > 1024 else { return nil }
@@ -2512,13 +2578,67 @@ struct DownloadQueueItem: Identifiable, Equatable {
     }
 }
 
-final class SteamDownloadManager: ObservableObject {
+private struct StoredDownload: Codable {
+    let id: String
+    let appid: String
+    let name: String
+    let pubfileID: String?
+    let coverURL: URL?
+    let source: GameSource
+    let folder: String
+    let cleanupPath: String?
+    let size: InstallSize?
+    let progress: Double?
+    let paused: Bool
+    let failure: String?
+}
+
+private final class LineBuffer {
+    private var pending = Data()
+
+    func lines(from data: Data) -> [String] {
+        pending.append(data)
+        var out: [String] = []
+        while let index = pending.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+            let lineData = pending[pending.startIndex..<index]
+            pending.removeSubrange(pending.startIndex...index)
+            if let line = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespaces), !line.isEmpty {
+                out.append(line)
+            }
+        }
+        return out
+    }
+}
+
+private struct DepotTracker {
+    var sizes: [String: Int64]
+    var current: String?
+    var finished: Set<String> = []
+
+    private var total: Int64 { sizes.values.reduce(0, +) }
+
+    func overall(_ percent: Double) -> Double {
+        let fraction = min(1, max(0, percent / 100))
+        guard total > 0, let current, let currentSize = sizes[current] else { return fraction }
+        let done = finished.subtracting([current]).reduce(Int64(0)) { $0 + (sizes[$1] ?? 0) }
+        return min(1, (Double(done) + Double(currentSize) * fraction) / Double(total))
+    }
+
+    var finishedFraction: Double? {
+        guard total > 0 else { return nil }
+        let done = finished.reduce(Int64(0)) { $0 + (sizes[$1] ?? 0) }
+        return min(1, Double(done) / Double(total))
+    }
+}
+
+final class DownloadManager: ObservableObject {
     @Published var queue: [DownloadQueueItem] = []
+    var onFinished: ((DownloadQueueItem, @escaping () -> Void) -> Void)?
 
     private var process: Process?
+    private var runningID: String?
     private var activeID: String?
-    private var onCompleteHandlers: [String: () -> Void] = [:]
-    private var steamAccountName: String = ""
+    private var attempt = 0
     private let steamAppsDir: URL
 
     // downloadStatusText only ever shows the latest line, which is useless for
@@ -2544,20 +2664,50 @@ final class SteamDownloadManager: ObservableObject {
     // failure and skip the retry/failed-state logic entirely.
     private var intentionalStop: Set<String> = []
 
+    private var depots = DepotTracker(sizes: [:])
     private var speedTimer: Timer?
     private var speedTrackingID: String?
-    private var speedSample: (bytes: Int64, at: Date)?
+    private var speedWindow: [(bytes: Int64, at: Date)] = []
+    private var terminationObserver: NSObjectProtocol?
+
+    private var storeURL: URL { MistEnv.supportDir.appendingPathComponent("downloads.json") }
 
     init(steamAppsDir: URL) {
         self.steamAppsDir = steamAppsDir
+        restore()
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.shutDown()
+        }
     }
 
-    func enqueue(appid: String, name: String, steamAccountName: String, coverURL: URL? = nil,
-                 onComplete: @escaping () -> Void) {
-        self.steamAccountName = steamAccountName
-        guard !queue.contains(where: { $0.id == appid }) else { return }
-        queue.append(DownloadQueueItem(id: appid, appid: appid, name: name, pubfileID: nil, coverURL: coverURL))
-        onCompleteHandlers[appid] = onComplete
+    private func shutDown() {
+        guard let proc = process, proc.isRunning, let id = runningID else { return }
+        intentionalStop.insert(id)
+        let pid = proc.processIdentifier
+        if queue.first(where: { $0.id == id })?.source == .epic {
+            Self.signalTree(pid, SIGINT)
+        } else {
+            proc.terminate()
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while proc.isRunning && Date() < deadline { usleep(50_000) }
+        if proc.isRunning { Self.signalTree(pid, SIGKILL) }
+        persist()
+    }
+
+    func enqueue(game: Game, folder: URL, size: InstallSize?) {
+        guard !queue.contains(where: { $0.id == game.id && $0.pubfileID == nil }) else { return }
+        let target = game.source == .epic ? folder : folder.appendingPathComponent(wineSafeDirName(game.name))
+        let cover = game.imageURL.isEmpty ? SteamLibraryService.coverURL(forAppID: game.id) : game.imageURL
+        var item = DownloadQueueItem(id: game.id, appid: game.id, name: game.name, pubfileID: nil,
+                                     coverURL: URL(string: cover))
+        item.source = game.source
+        item.folder = target.path
+        item.size = size
+        if game.source != .epic, Self.ownsFolder(target) { item.cleanupPath = target.path }
+        queue.append(item)
+        persist()
         processQueueIfIdle()
     }
 
@@ -2571,14 +2721,20 @@ final class SteamDownloadManager: ObservableObject {
     // runtime instead of scanning the folder directly, and Mist doesn't (and can't,
     // without running a real Steam client) implement that API. Works for games that
     // load workshop content straight off disk; does nothing for ones that don't.
-    func enqueueWorkshopItem(appid: String, pubfileID: String, gameName: String, steamAccountName: String,
-                              onComplete: @escaping () -> Void) {
-        self.steamAccountName = steamAccountName
+    func enqueueWorkshopItem(appid: String, pubfileID: String, gameName: String) {
         let id = "\(appid):\(pubfileID)"
         guard !queue.contains(where: { $0.id == id }) else { return }
-        let name = "\(gameName) — Workshop Item \(pubfileID)"
-        queue.append(DownloadQueueItem(id: id, appid: appid, name: name, pubfileID: pubfileID, coverURL: nil))
-        onCompleteHandlers[id] = onComplete
+        let target = steamAppsDir.appendingPathComponent("workshop/content/\(appid)/\(pubfileID)")
+        var item = DownloadQueueItem(id: id, appid: appid, name: "\(gameName) Workshop item \(pubfileID)",
+                                     pubfileID: pubfileID, coverURL: nil)
+        item.folder = target.path
+        if Self.ownsFolder(target) { item.cleanupPath = target.path }
+        queue.append(item)
+        persist()
+        processQueueIfIdle()
+    }
+
+    func resumeAfterLaunch() {
         processQueueIfIdle()
     }
 
@@ -2590,90 +2746,98 @@ final class SteamDownloadManager: ObservableObject {
     private func start(id: String) {
         guard let idx = queue.firstIndex(where: { $0.id == id }) else { return }
         queue[idx].state = .downloading
-        queue[idx].statusText = "Preparing…"
+        queue[idx].statusText = "Preparing"
         queue[idx].progress = nil
         queue[idx].bytesPerSecond = nil
         queue[idx].etaSeconds = nil
         activeID = id
+        attempt += 1
+        let current = attempt
         connectionRetryCount = 0
         recentOutputLines = []
+        persist()
+        let item = queue[idx]
 
-        Task {
-            do {
-                try await DepotDownloaderManager.ensureInstalled { [weak self] status in
-                    Task { @MainActor in
-                        guard let self, let idx = self.queue.firstIndex(where: { $0.id == id }) else { return }
-                        self.queue[idx].statusText = status
-                    }
-                }
-                await MainActor.run { self.runDepotDownloader(id: id) }
-            } catch {
-                await MainActor.run { self.finishWithFailure(id: id, message: error.localizedDescription) }
+        Task { @MainActor in
+            guard self.attempt == current else { return }
+            if item.source == .epic {
+                self.runLegendary(id: id)
+                return
             }
+            do {
+                try await DepotDownloaderManager.ensureInstalled { status in
+                    Task { @MainActor in self.setStatus(status, for: id) }
+                }
+            } catch {
+                self.finishWithFailure(id: id, message: error.localizedDescription)
+                return
+            }
+            guard self.attempt == current, self.activeID == id else { return }
+            if item.pubfileID == nil, item.size == nil {
+                self.setStatus("Checking size", for: id)
+                let size = await Self.measureSteam(appid: item.appid)
+                guard self.attempt == current, self.activeID == id,
+                      let idx = self.queue.firstIndex(where: { $0.id == id }) else { return }
+                self.queue[idx].size = size
+                self.persist()
+            }
+            guard self.attempt == current, self.activeID == id else { return }
+            self.runDepotDownloader(id: id)
         }
+    }
+
+    private func setStatus(_ text: String, for id: String) {
+        guard let idx = queue.firstIndex(where: { $0.id == id }), queue[idx].state == .downloading else { return }
+        queue[idx].statusText = text
     }
 
     private func runDepotDownloader(id: String) {
         guard let idx = queue.firstIndex(where: { $0.id == id }) else { return }
         let item = queue[idx]
-        let tool = DepotDownloaderManager.installPath.path
-        queue[idx].statusText = "Signing in with your Steam login…"
-
-        let installDir: URL
-        if let pubfileID = item.pubfileID {
-            installDir = steamAppsDir.appendingPathComponent("workshop/content/\(item.appid)/\(pubfileID)")
-        } else {
-            let safeName = wineSafeDirName(item.name)
-            installDir = steamAppsDir.appendingPathComponent("common").appendingPathComponent(safeName)
+        guard let account = Self.sessionAccountName() else {
+            finishWithFailure(id: id, message: "Sign in to Steam to download games.")
+            return
         }
-        try? FileManager.default.createDirectory(at: installDir, withIntermediateDirectories: true)
+        let installDir = URL(fileURLWithPath: item.folder)
+        do {
+            try FileManager.default.createDirectory(at: installDir, withIntermediateDirectories: true)
+        } catch {
+            finishWithFailure(id: id, message: "Mist can't write to \(installDir.deletingLastPathComponent().path).")
+            return
+        }
+        queue[idx].statusText = "Connecting to Steam"
+        depots = DepotTracker(sizes: item.size?.parts ?? [:])
 
         // Single-login: our patched DepotDownloader seeds Mist's own persistent
         // session token (passed via MIST_REFRESH_TOKEN) into its login store, so
         // "-username <account> -remember-password" logs in non-interactively with
         // Mist's one QR sign-in — no separate DepotDownloader QR scan, ever.
         var args = ["-app", item.appid, "-os", "windows", "-dir", installDir.path,
-                    "-username", steamAccountName, "-remember-password"]
+                    "-username", account, "-remember-password"]
         if let pubfileID = item.pubfileID { args += ["-pubfile", pubfileID] }
 
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: tool)
+        proc.executableURL = DepotDownloaderManager.installPath
         proc.arguments = args
         var env = ProcessInfo.processInfo.environment
         if let token = Self.sessionRefreshToken() { env["MIST_REFRESH_TOKEN"] = token }
         proc.environment = env
+        proc.standardInput = FileHandle.nullDevice
 
         let outPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = outPipe
-
-        // DepotDownloader prints "NN.NN% path/to/file" per chunk — the only line
-        // type treated as real, user-facing progress.
-        let progressRegex = try? NSRegularExpression(pattern: "^(\\d+\\.\\d+)%")
-
+        let buffer = LineBuffer()
         outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            let lines = buffer.lines(from: data)
+            guard !lines.isEmpty else { return }
             DispatchQueue.main.async {
-                guard let self else { return }
-                for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
-                    let l = String(rawLine).replacingOccurrences(of: "\r", with: "")
-                        .trimmingCharacters(in: .whitespaces)
-                    guard !l.isEmpty else { continue }
-                    self.recentOutputLines.append(l)
-                    if self.recentOutputLines.count > self.maxRecentLines {
-                        self.recentOutputLines.removeFirst()
-                    }
-                    guard let idx = self.queue.firstIndex(where: { $0.id == id }) else { continue }
-                    if let regex = progressRegex,
-                       let m = regex.firstMatch(in: l, range: NSRange(l.startIndex..., in: l)),
-                       let r = Range(m.range(at: 1), in: l), let pct = Double(l[r]) {
-                        self.queue[idx].progress = pct / 100
-                        self.queue[idx].statusText = "Downloading \(item.name)…"
-                    } else {
-                        self.queue[idx].statusText = l
-                    }
-                }
+                lines.forEach { self?.handleSteamLine($0, id: id) }
             }
         }
 
@@ -2686,10 +2850,11 @@ final class SteamDownloadManager: ObservableObject {
                 // identity/id checks — by the time this fires, a pause() may have
                 // already moved the queue on to a different active item, and
                 // blindly clearing shared state here would stomp on it.
-                if self.activeID == id { self.activeID = nil }
-                if self.process === p { self.process = nil }
+                if self.process === p {
+                    self.process = nil
+                    self.runningID = nil
+                }
                 self.stopSpeedTracking(for: id)
-
                 if wasIntentional {
                     // pause()/cancel() already updated queue state (or removed
                     // the item) — nothing left to do.
@@ -2698,16 +2863,12 @@ final class SteamDownloadManager: ObservableObject {
 
                 if p.terminationStatus == 0 {
                     self.connectionRetryCount = 0
-                    if item.pubfileID == nil {
-                        let size = Self.directorySize(installDir)
-                        MistManifest.add(MistInstalledGame(appid: item.appid, name: item.name,
-                                                           installDir: installDir.path, sizeBytes: size),
-                                         steamAppsDir: self.steamAppsDir)
+                    if self.activeID == id { self.activeID = nil }
+                    if let problem = Self.problemWithSteamInstall(item, at: installDir) {
+                        self.finishWithFailure(id: id, message: problem)
+                    } else {
+                        self.complete(id: id)
                     }
-                    self.queue.removeAll { $0.id == id }
-                    let onComplete = self.onCompleteHandlers.removeValue(forKey: id)
-                    onComplete?()
-                    self.processQueueIfIdle()
                     return
                 }
 
@@ -2717,19 +2878,17 @@ final class SteamDownloadManager: ObservableObject {
                 if looksLikeConnectionHiccup && self.connectionRetryCount < self.maxConnectionRetries {
                     self.connectionRetryCount += 1
                     if let idx = self.queue.firstIndex(where: { $0.id == id }) {
-                        self.queue[idx].statusText = "Steam connection hiccup — retrying (\(self.connectionRetryCount)/\(self.maxConnectionRetries))…"
+                        self.queue[idx].statusText = "Reconnecting to Steam (\(self.connectionRetryCount) of \(self.maxConnectionRetries))"
                         self.queue[idx].progress = nil
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
                         guard let idx = self.queue.firstIndex(where: { $0.id == id }), self.queue[idx].state == .downloading,
-                              self.activeID == nil else { return }
-                        self.activeID = id
+                              self.activeID == id else { return }
                         self.runDepotDownloader(id: id)
                     }
                 } else {
                     self.connectionRetryCount = 0
-                    let tail = self.recentOutputLines.suffix(6).joined(separator: "\n")
-                    self.finishWithFailure(id: id, message: "Download failed (exit \(p.terminationStatus)).\n\(tail)")
+                    self.finishWithFailure(id: id, message: Self.explainSteamFailure(self.recentOutputLines, status: p.terminationStatus))
                 }
             }
         }
@@ -2737,9 +2896,195 @@ final class SteamDownloadManager: ObservableObject {
         do {
             try proc.run()
             process = proc
+            runningID = id
             startSpeedTracking(id: id, installDir: installDir)
         } catch {
-            finishWithFailure(id: id, message: "Couldn't start DepotDownloader: \(error.localizedDescription)")
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            finishWithFailure(id: id, message: "Couldn't start the Steam downloader: \(error.localizedDescription)")
+        }
+    }
+
+    // DepotDownloader prints "NN.NN% path/to/file" per chunk — the only line
+    // type treated as real, user-facing progress.
+    private static let percentRegex = try? NSRegularExpression(pattern: "^\\s*(\\d+(?:\\.\\d+)?)%")
+    private static let depotStartRegex = try? NSRegularExpression(pattern: "^Downloading depot (\\d+)$")
+    private static let depotDoneRegex = try? NSRegularExpression(pattern: "^Depot (\\d+) - Downloaded")
+
+    private func handleSteamLine(_ line: String, id: String) {
+        recentOutputLines.append(line)
+        if recentOutputLines.count > maxRecentLines { recentOutputLines.removeFirst() }
+        guard let idx = queue.firstIndex(where: { $0.id == id }), queue[idx].state == .downloading else { return }
+
+        if let percent = Self.capture(Self.percentRegex, in: line).flatMap(Double.init) {
+            queue[idx].progress = depots.overall(percent)
+            queue[idx].statusText = "Downloading"
+        } else if let depot = Self.capture(Self.depotStartRegex, in: line) {
+            depots.current = depot
+            queue[idx].statusText = "Downloading"
+        } else if let depot = Self.capture(Self.depotDoneRegex, in: line) {
+            depots.finished.insert(depot)
+            if let fraction = depots.finishedFraction { queue[idx].progress = fraction }
+        } else if line.hasPrefix("Connecting to Steam3") || line.hasPrefix("Logging") {
+            queue[idx].statusText = "Connecting to Steam"
+        } else if line.hasPrefix("Processing depot") || line.hasPrefix("Got manifest") || line.hasSuffix(" manifest") {
+            queue[idx].statusText = "Reading file list"
+        } else if line.hasPrefix("Pre-allocating") {
+            queue[idx].statusText = "Preparing files"
+        } else if line.hasPrefix("Validating") {
+            queue[idx].statusText = "Checking files"
+        } else if line.hasPrefix("Total downloaded") {
+            queue[idx].progress = 1
+            queue[idx].statusText = "Finishing"
+        }
+    }
+
+    private func runLegendary(id: String) {
+        guard let idx = queue.firstIndex(where: { $0.id == id }) else { return }
+        let item = queue[idx]
+        guard FileManager.default.isExecutableFile(atPath: legendaryPath) else {
+            finishWithFailure(id: id, message: "The Epic launcher (legendary) isn't installed.")
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(atPath: item.folder, withIntermediateDirectories: true)
+        } catch {
+            finishWithFailure(id: id, message: "Mist can't write to \(item.folder).")
+            return
+        }
+        queue[idx].statusText = "Connecting to Epic"
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: legendaryPath)
+        proc.arguments = ["-y", "install", item.appid, "--base-path", item.folder,
+                          "--platform", "Windows", "--skip-sdl"]
+        proc.standardInput = FileHandle.nullDevice
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = outPipe
+        let buffer = LineBuffer()
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            let lines = buffer.lines(from: data)
+            guard !lines.isEmpty else { return }
+            DispatchQueue.main.async {
+                lines.forEach { self?.handleEpicLine($0, id: id) }
+            }
+        }
+
+        proc.terminationHandler = { [weak self] p in
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let wasIntentional = self.intentionalStop.remove(id) != nil
+                if self.process === p {
+                    self.process = nil
+                    self.runningID = nil
+                }
+                if wasIntentional { return }
+                if self.activeID == id { self.activeID = nil }
+                if p.terminationStatus == 0 {
+                    self.complete(id: id)
+                } else {
+                    self.finishWithFailure(id: id, message: Self.explainEpicFailure(self.recentOutputLines, status: p.terminationStatus))
+                }
+            }
+        }
+
+        do {
+            try proc.run()
+            process = proc
+            runningID = id
+        } catch {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            finishWithFailure(id: id, message: "Couldn't start the Epic launcher: \(error.localizedDescription)")
+        }
+    }
+
+    private static let epicProgressRegex = try? NSRegularExpression(pattern: "Progress: (\\d+(?:\\.\\d+)?)%")
+    private static let epicETARegex = try? NSRegularExpression(pattern: "ETA: (\\d+:\\d+:\\d+)")
+    private static let epicSpeedRegex = try? NSRegularExpression(pattern: "\\+ Download\\s*-\\s*(\\d+(?:\\.\\d+)?) MiB/s")
+    private static let epicPathRegex = try? NSRegularExpression(pattern: "Install path: (.+)$")
+    private static let epicSizeRegex = try? NSRegularExpression(pattern: "Install size: (\\d+(?:\\.\\d+)?) MiB")
+
+    private func handleEpicLine(_ line: String, id: String) {
+        recentOutputLines.append(line)
+        if recentOutputLines.count > maxRecentLines { recentOutputLines.removeFirst() }
+        guard let idx = queue.firstIndex(where: { $0.id == id }), queue[idx].state == .downloading else { return }
+
+        if let percent = Self.capture(Self.epicProgressRegex, in: line).flatMap(Double.init) {
+            queue[idx].progress = min(1, percent / 100)
+            queue[idx].statusText = "Downloading"
+        } else if let eta = Self.capture(Self.epicETARegex, in: line) {
+            let parts = eta.split(separator: ":").compactMap { Double($0) }
+            if parts.count == 3 { queue[idx].etaSeconds = parts[0] * 3600 + parts[1] * 60 + parts[2] }
+        } else if let speed = Self.capture(Self.epicSpeedRegex, in: line).flatMap(Double.init) {
+            queue[idx].bytesPerSecond = speed * 1_048_576
+        } else if let path = Self.capture(Self.epicPathRegex, in: line) {
+            let target = URL(fileURLWithPath: path.trimmingCharacters(in: .whitespaces))
+            if queue[idx].cleanupPath == nil, Self.ownsFolder(target),
+               target.path.hasPrefix(queue[idx].folder + "/") {
+                queue[idx].cleanupPath = target.path
+                persist()
+            }
+        } else if let mib = Self.capture(Self.epicSizeRegex, in: line).flatMap(Double.init), queue[idx].size == nil {
+            queue[idx].size = InstallSize(total: Int64(mib * 1_048_576))
+        } else if line.contains("previously interrupted download") {
+            queue[idx].statusText = "Resuming"
+        } else if line.contains("Verifying") {
+            queue[idx].statusText = "Checking files"
+        } else if line.contains("Finished installation") || line.contains("has been installed") {
+            queue[idx].progress = 1
+            queue[idx].statusText = "Finishing"
+        }
+    }
+
+    private static func capture(_ regex: NSRegularExpression?, in line: String) -> String? {
+        guard let regex,
+              let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+              match.numberOfRanges > 1,
+              let range = Range(match.range(at: 1), in: line) else { return nil }
+        return String(line[range])
+    }
+
+    private func complete(id: String) {
+        guard let idx = queue.firstIndex(where: { $0.id == id }) else { return }
+        queue[idx].progress = 1
+        queue[idx].statusText = "Finishing"
+        queue[idx].bytesPerSecond = nil
+        queue[idx].etaSeconds = nil
+        let item = queue[idx]
+        let finalize: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.queue.removeAll { $0.id == id }
+            self.persist()
+            self.processQueueIfIdle()
+        }
+        let record: () -> Void = { [weak self] in
+            guard let self else { return }
+            if let onFinished = self.onFinished {
+                onFinished(item, finalize)
+            } else {
+                finalize()
+            }
+        }
+        guard item.source == .steam, item.pubfileID == nil else {
+            record()
+            return
+        }
+        let folder = URL(fileURLWithPath: item.folder)
+        let steamAppsDir = self.steamAppsDir
+        DispatchQueue.global(qos: .utility).async {
+            let size = Self.directorySize(folder)
+            DispatchQueue.main.async {
+                MistManifest.add(MistInstalledGame(appid: item.appid, name: item.name,
+                                                   installDir: folder.path, sizeBytes: size),
+                                 steamAppsDir: steamAppsDir)
+                record()
+            }
         }
     }
 
@@ -2747,7 +3092,11 @@ final class SteamDownloadManager: ObservableObject {
         guard let idx = queue.firstIndex(where: { $0.id == id }) else { return }
         queue[idx].state = .failed(message)
         queue[idx].progress = nil
+        queue[idx].bytesPerSecond = nil
+        queue[idx].etaSeconds = nil
         if activeID == id { activeID = nil }
+        stopSpeedTracking(for: id)
+        persist()
         processQueueIfIdle()
     }
 
@@ -2757,12 +3106,14 @@ final class SteamDownloadManager: ObservableObject {
     /// with the same args, not any byte-range logic of our own.
     func pause(id: String) {
         guard let idx = queue.firstIndex(where: { $0.id == id }), queue[idx].state == .downloading else { return }
-        intentionalStop.insert(id)
-        process?.terminate()
+        stopRunning(id)
         queue[idx].state = .paused
         queue[idx].statusText = "Paused"
+        queue[idx].bytesPerSecond = nil
+        queue[idx].etaSeconds = nil
         stopSpeedTracking(for: id)
         if activeID == id { activeID = nil }
+        persist()
         processQueueIfIdle()
     }
 
@@ -2774,30 +3125,34 @@ final class SteamDownloadManager: ObservableObject {
         item.state = .queued
         item.statusText = ""
         queue.insert(item, at: 0)
+        persist()
         processQueueIfIdle()
     }
 
     func retry(id: String) { resume(id: id) }
 
     func cancel(id: String) {
-        if activeID == id {
-            intentionalStop.insert(id)
-            process?.terminate()
-            stopSpeedTracking(for: id)
-            activeID = nil
-        }
+        guard let item = queue.first(where: { $0.id == id }) else { return }
+        let running = runningID == id ? process : nil
+        stopRunning(id)
+        stopSpeedTracking(for: id)
+        if activeID == id { activeID = nil }
         queue.removeAll { $0.id == id }
-        onCompleteHandlers.removeValue(forKey: id)
+        persist()
+        Self.removeLeftovers(of: item, after: running)
+        processQueueIfIdle()
     }
 
     func moveUp(id: String) {
         guard let idx = queue.firstIndex(where: { $0.id == id }), idx > 0 else { return }
         queue.swapAt(idx, idx - 1)
+        persist()
     }
 
     func moveDown(id: String) {
         guard let idx = queue.firstIndex(where: { $0.id == id }), idx < queue.count - 1 else { return }
         queue.swapAt(idx, idx + 1)
+        persist()
     }
 
     private func isResumable(_ item: DownloadQueueItem) -> Bool {
@@ -2806,39 +3161,153 @@ final class SteamDownloadManager: ObservableObject {
         return false
     }
 
-    // Samples the install directory's on-disk size every 2s (off the main thread —
-    // a recursive enumerator over a large install shouldn't block UI) to derive a
-    // real speed and, from the current percentage, a rough ETA. DepotDownloader
-    // only ever prints a percentage, never a byte count, so this is the only way
-    // to get either without reimplementing its manifest parsing. Guarded by
-    // speedTrackingID throughout so a stale timer from an already-superseded
-    // download can't clobber whatever item is actually active now.
+    private func stopRunning(_ id: String) {
+        guard runningID == id, let proc = process, proc.isRunning else { return }
+        intentionalStop.insert(id)
+        let isEpic = queue.first(where: { $0.id == id })?.source == .epic
+        if isEpic {
+            let pid = proc.processIdentifier
+            Self.signalTree(pid, SIGINT)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+                if proc.isRunning { Self.signalTree(pid, SIGTERM) }
+            }
+        } else {
+            proc.terminate()
+        }
+    }
+
+    private static func signalTree(_ pid: pid_t, _ signal: Int32) {
+        var pids: [pid_t] = [pid]
+        var index = 0
+        while index < pids.count {
+            pids += childProcesses(of: pids[index])
+            index += 1
+        }
+        for target in pids.reversed() { kill(target, signal) }
+    }
+
+    private static func childProcesses(of pid: pid_t) -> [pid_t] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-P", String(pid)]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return [] }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(decoding: data, as: UTF8.self).split(separator: "\n").compactMap { pid_t($0) }
+    }
+
+    private static func removeLeftovers(of item: DownloadQueueItem, after running: Process?) {
+        let resumeFile = item.source == .epic
+            ? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/legendary/tmp/\(item.appid).resume")
+            : nil
+        guard item.cleanupPath != nil || resumeFile != nil else { return }
+        DispatchQueue.global(qos: .utility).async {
+            running?.waitUntilExit()
+            if let path = item.cleanupPath { try? FileManager.default.removeItem(atPath: path) }
+            if let resumeFile { try? FileManager.default.removeItem(at: resumeFile) }
+        }
+    }
+
+    private static func ownsFolder(_ url: URL) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return true }
+        let marker = url.appendingPathComponent(".DepotDownloader").path
+        let contents = (try? fm.contentsOfDirectory(atPath: url.path)) ?? []
+        return contents.isEmpty || fm.fileExists(atPath: marker)
+    }
+
+    private static func problemWithSteamInstall(_ item: DownloadQueueItem, at folder: URL) -> String? {
+        let fm = FileManager.default
+        guard let walker = fm.enumerator(at: folder, includingPropertiesForKeys: [.isRegularFileKey],
+                                         options: [.skipsHiddenFiles]) else {
+            return "The downloaded files couldn't be found."
+        }
+        var hasFiles = false
+        for case let url as URL in walker {
+            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { continue }
+            hasFiles = true
+            if item.pubfileID != nil || url.pathExtension.lowercased() == "exe" { return nil }
+        }
+        if !hasFiles { return "Steam didn't deliver any files. This game may not have a Windows version for your account." }
+        return "The download has no Windows program in it, so Mist can't start this game."
+    }
+
+    private static func explainSteamFailure(_ lines: [String], status: Int32) -> String {
+        let text = lines.joined(separator: "\n")
+        if text.contains("No space left on device") || text.contains("Disk full") {
+            return "Not enough disk space at the install location."
+        }
+        if text.contains("Access to the path") || text.contains("Permission denied") || text.contains("UnauthorizedAccess") {
+            return "Mist can't write to the install location."
+        }
+        if text.contains("is not available from this account") || text.contains("No subscription") {
+            return "This Steam account can't download this game."
+        }
+        if text.contains("InvalidPassword") || text.contains("Enter account password") || text.contains("AccessDenied") || text.contains("Expired") {
+            return "Your Steam sign-in expired. Sign in again in Settings."
+        }
+        if connectionFailureMarkers.contains(where: { text.contains($0) }) {
+            return "Couldn't reach Steam. Check your connection and try again."
+        }
+        if let last = lines.last(where: { !$0.hasSuffix("%") && !$0.contains("% ") }) {
+            return "Download failed: \(last)"
+        }
+        return "Download failed (exit \(status))."
+    }
+
+    private static func explainEpicFailure(_ lines: [String], status: Int32) -> String {
+        let text = lines.joined(separator: "\n")
+        if text.contains("No space left on device") || text.contains("Not enough available disk space") {
+            return "Not enough disk space at the install location."
+        }
+        if text.contains("Permission denied") {
+            return "Mist can't write to the install location."
+        }
+        if text.contains("No saved credentials") || text.contains("Login failed") || text.contains("not logged in") {
+            return "Your Epic sign-in expired. Sign in again in Settings."
+        }
+        if let last = lines.last(where: { $0.contains("ERROR") || $0.contains("Error") }) {
+            return "Install failed: \(last)"
+        }
+        return "Install failed (exit \(status))."
+    }
+
     private func startSpeedTracking(id: String, installDir: URL) {
         speedTrackingID = id
-        speedSample = nil
+        speedWindow = []
         speedTimer?.invalidate()
-        speedTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            guard let self, self.speedTrackingID == id else { return }
-            DispatchQueue.global(qos: .utility).async {
-                let bytes = Self.directorySize(installDir)
-                let now = Date()
-                DispatchQueue.main.async {
-                    guard self.speedTrackingID == id,
-                          let idx = self.queue.firstIndex(where: { $0.id == id }) else { return }
-                    defer { self.speedSample = (bytes, now) }
-                    guard let prev = self.speedSample else { return }
-                    let dt = now.timeIntervalSince(prev.at)
-                    guard dt > 0.5 else { return }
-                    let bps = max(0, Double(bytes - prev.bytes) / dt)
-                    self.queue[idx].bytesPerSecond = bps
-                    if let progress = self.queue[idx].progress, progress > 0.02, bps > 0 {
-                        let estTotal = Double(bytes) / progress
-                        self.queue[idx].etaSeconds = max(0, estTotal - Double(bytes)) / bps
-                    } else {
-                        self.queue[idx].etaSeconds = nil
-                    }
-                }
+        speedTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            guard let self, self.speedTrackingID == id,
+                  let idx = self.queue.firstIndex(where: { $0.id == id }) else { return }
+            if let bytes = self.queue[idx].downloadedBytes {
+                self.recordSpeedSample(bytes, for: id)
+                return
             }
+            DispatchQueue.global(qos: .utility).async {
+                let bytes = Self.allocatedSize(installDir)
+                DispatchQueue.main.async { self.recordSpeedSample(bytes, for: id) }
+            }
+        }
+    }
+
+    private func recordSpeedSample(_ bytes: Int64, for id: String) {
+        guard speedTrackingID == id, let idx = queue.firstIndex(where: { $0.id == id }) else { return }
+        speedWindow.append((bytes, Date()))
+        if speedWindow.count > 8 { speedWindow.removeFirst() }
+        guard let first = speedWindow.first, let last = speedWindow.last else { return }
+        let elapsed = last.at.timeIntervalSince(first.at)
+        guard elapsed >= 4.5 else { return }
+        let speed = max(0, Double(last.bytes - first.bytes) / elapsed)
+        queue[idx].bytesPerSecond = speed
+        if speed > 0, let total = queue[idx].size?.total {
+            queue[idx].etaSeconds = max(0, Double(total - last.bytes)) / speed
+        } else if speed > 0, let progress = queue[idx].progress, progress > 0.02 {
+            queue[idx].etaSeconds = max(0, Double(last.bytes) / progress - Double(last.bytes)) / speed
+        } else {
+            queue[idx].etaSeconds = nil
         }
     }
 
@@ -2846,18 +3315,152 @@ final class SteamDownloadManager: ObservableObject {
         guard speedTrackingID == id else { return }
         speedTimer?.invalidate()
         speedTimer = nil
-        speedSample = nil
+        speedWindow = []
         speedTrackingID = nil
+    }
+
+    private func persist() {
+        let stored = queue.filter { $0.state != .done }.map { item -> StoredDownload in
+            var failure: String?
+            if case .failed(let message) = item.state { failure = message }
+            return StoredDownload(id: item.id, appid: item.appid, name: item.name, pubfileID: item.pubfileID,
+                                  coverURL: item.coverURL, source: item.source, folder: item.folder,
+                                  cleanupPath: item.cleanupPath, size: item.size, progress: item.progress,
+                                  paused: item.state == .paused, failure: failure)
+        }
+        guard let data = try? JSONEncoder().encode(stored) else { return }
+        try? data.write(to: storeURL, options: .atomic)
+    }
+
+    private func restore() {
+        guard let data = try? Data(contentsOf: storeURL),
+              let stored = try? JSONDecoder().decode([StoredDownload].self, from: data) else { return }
+        queue = stored.map { entry in
+            var item = DownloadQueueItem(id: entry.id, appid: entry.appid, name: entry.name,
+                                         pubfileID: entry.pubfileID, coverURL: entry.coverURL)
+            item.source = entry.source
+            item.folder = entry.folder
+            item.cleanupPath = entry.cleanupPath
+            item.size = entry.size
+            item.progress = entry.progress
+            if let failure = entry.failure {
+                item.state = .failed(failure)
+            } else if entry.paused {
+                item.state = .paused
+                item.statusText = "Paused"
+            }
+            return item
+        }
+    }
+
+    static func measure(_ game: Game) async -> InstallSize? {
+        switch game.source {
+        case .steam: return await measureSteam(appid: game.id)
+        case .epic: return await measureEpic(appName: game.id)
+        case .custom: return nil
+        }
+    }
+
+    static func measureSteam(appid: String) async -> InstallSize? {
+        guard let account = sessionAccountName() else { return nil }
+        if !DepotDownloaderManager.isInstalled {
+            try? await DepotDownloaderManager.ensureInstalled { _ in }
+        }
+        guard DepotDownloaderManager.isInstalled else { return nil }
+        let token = sessionRefreshToken()
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let fm = FileManager.default
+                let temp = fm.temporaryDirectory.appendingPathComponent("mist-size-\(UUID().uuidString)")
+                defer { try? fm.removeItem(at: temp) }
+                try? fm.createDirectory(at: temp, withIntermediateDirectories: true)
+                let p = Process()
+                p.executableURL = DepotDownloaderManager.installPath
+                p.arguments = ["-app", appid, "-os", "windows", "-dir", temp.path, "-username", account,
+                               "-remember-password", "-manifest-only",
+                               "-loginid", String(UInt32.random(in: 1_000_000...4_000_000_000))]
+                var env = ProcessInfo.processInfo.environment
+                if let token { env["MIST_REFRESH_TOKEN"] = token }
+                p.environment = env
+                p.standardInput = FileHandle.nullDevice
+                p.standardOutput = FileHandle.nullDevice
+                p.standardError = FileHandle.nullDevice
+                guard runToCompletion(p, timeout: 60) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                var parts: [String: Int64] = [:]
+                let files = (try? fm.contentsOfDirectory(atPath: temp.path)) ?? []
+                for file in files where file.hasPrefix("manifest_") && file.hasSuffix(".txt") {
+                    let depot = file.split(separator: "_").dropFirst().first.map(String.init) ?? file
+                    guard let text = try? String(contentsOf: temp.appendingPathComponent(file), encoding: .utf8),
+                          let regex = try? NSRegularExpression(pattern: "Total bytes on disk\\s*:\\s*(\\d+)"),
+                          let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+                          let range = Range(match.range(at: 1), in: text),
+                          let bytes = Int64(text[range]) else { continue }
+                    parts[depot] = bytes
+                }
+                let total = parts.values.reduce(0, +)
+                continuation.resume(returning: total > 0 ? InstallSize(total: total, parts: parts) : nil)
+            }
+        }
+    }
+
+    static func measureEpic(appName: String) async -> InstallSize? {
+        guard FileManager.default.isExecutableFile(atPath: legendaryPath) else { return nil }
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: legendaryPath)
+                p.arguments = ["info", appName, "--json", "--platform", "Windows"]
+                let pipe = Pipe()
+                p.standardInput = FileHandle.nullDevice
+                p.standardOutput = pipe
+                p.standardError = FileHandle.nullDevice
+                do { try p.run() } catch {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let manifest = json["manifest"] as? [String: Any],
+                      let size = (manifest["disk_size"] as? NSNumber)?.int64Value, size > 0 else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: InstallSize(total: size))
+            }
+        }
+    }
+
+    private static func runToCompletion(_ process: Process, timeout: TimeInterval) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in done.signal() }
+        do { try process.run() } catch { return false }
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            process.terminate()
+            return false
+        }
+        return process.terminationStatus == 0
     }
 
     // Mist's own persistent refresh token, read from the session file — passed to
     // our patched DepotDownloader so downloads reuse the single QR login.
     private static func sessionRefreshToken() -> String? {
+        sessionValue("refreshToken")
+    }
+
+    private static func sessionAccountName() -> String? {
+        sessionValue("accountName")
+    }
+
+    private static func sessionValue(_ key: String) -> String? {
         let url = MistEnv.supportDir.appendingPathComponent("steam_session.json")
         guard let data = try? Data(contentsOf: url),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let tok = obj["refreshToken"] as? String, !tok.isEmpty else { return nil }
-        return tok
+              let value = obj[key] as? String, !value.isEmpty else { return nil }
+        return value
     }
 
     private static func directorySize(_ url: URL) -> Int64 {
@@ -2865,6 +3468,15 @@ final class SteamDownloadManager: ObservableObject {
         var total: Int64 = 0
         for case let fileURL as URL in en {
             total += Int64((try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        }
+        return total
+    }
+
+    private static func allocatedSize(_ url: URL) -> Int64 {
+        guard let en = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.totalFileAllocatedSizeKey]) else { return 0 }
+        var total: Int64 = 0
+        for case let fileURL as URL in en {
+            total += Int64((try? fileURL.resourceValues(forKeys: [.totalFileAllocatedSizeKey]))?.totalFileAllocatedSize ?? 0)
         }
         return total
     }
@@ -3008,7 +3620,7 @@ class ProcessManager: ObservableObject {
         case .steam, .custom:
             // Steam games (and custom apps) always run their .exe directly under
             // Wine — Mist never runs the actual Steam client under Wine (login and
-            // downloads are both native; see SteamAuthManager / SteamDownloadManager),
+            // downloads are both native; see SteamAuthManager / DownloadManager),
             // so "normal" and "no EAC" are the same thing here. Custom apps have no
             // anti-cheat/legendary concept either, so they follow the same path.
             switch mode {
@@ -3361,8 +3973,6 @@ class ProcessManager: ObservableObject {
     @Published var epicLoggedIn = false
     @Published var epicUsername: String = ""
     @Published var epicLoginInProgress = false
-    @Published var epicInstallProgress: String = ""
-    @Published var epicInstalling = false
     @Published var epicUninstalling = false
 
     @Published var epicLoginError: String = ""
@@ -3484,76 +4094,6 @@ class ProcessManager: ObservableObject {
                 } else {
                     self?.epicLoginError = "Login failed: \(output.prefix(200))"
                     self?.checkEpicLogin()
-                }
-            }
-        }
-    }
-
-    func epicInstall(appName: String) {
-        guard FileManager.default.isExecutableFile(atPath: legendaryPath) else {
-            epicInstallProgress = "legendary (Epic Games CLI) isn't installed."
-            return
-        }
-        epicInstalling = true
-        epicInstallProgress = "Starting download..."
-
-        let installDir = library.epicDir.path
-        // Ensure Epic Games directory exists
-        try? FileManager.default.createDirectory(atPath: installDir, withIntermediateDirectories: true)
-
-        DispatchQueue.global().async { [weak self] in
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: legendaryPath)
-            proc.arguments = ["install", appName,
-                              "--base-path", installDir,
-                              "--platform", "Windows",
-                              "-y"]          // auto-confirm; downloads use HTTPS
-
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            proc.standardOutput = outPipe
-            proc.standardError = errPipe
-
-            // Read both stdout and stderr for progress
-            for pipe in [outPipe, errPipe] {
-                pipe.fileHandleForReading.readabilityHandler = { handle in
-                    let data = handle.availableData
-                    guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-                    for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
-                        let l = String(line).trimmingCharacters(in: .whitespaces)
-                        if !l.isEmpty {
-                            DispatchQueue.main.async {
-                                self?.epicInstallProgress = l
-                            }
-                        }
-                    }
-                }
-            }
-
-            proc.terminationHandler = { [weak self] p in
-                outPipe.fileHandleForReading.readabilityHandler = nil
-                errPipe.fileHandleForReading.readabilityHandler = nil
-                DispatchQueue.main.async {
-                    self?.epicInstalling = false
-                    if p.terminationStatus == 0 {
-                        self?.epicInstallProgress = "Done!"
-                        self?.library.scan()
-                    } else {
-                        self?.epicInstallProgress = "Install failed (exit \(p.terminationStatus))"
-                    }
-                }
-            }
-
-            do {
-                try proc.run()
-            } catch {
-                // run() threw — terminationHandler won't fire, so clear state and
-                // surface the error instead of wedging the install bar forever.
-                outPipe.fileHandleForReading.readabilityHandler = nil
-                errPipe.fileHandleForReading.readabilityHandler = nil
-                DispatchQueue.main.async {
-                    self?.epicInstalling = false
-                    self?.epicInstallProgress = "Couldn't start install: \(error.localizedDescription)"
                 }
             }
         }

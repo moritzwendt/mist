@@ -98,21 +98,20 @@ struct ActivityCapsule: View {
 }
 
 struct DownloadsPanel: View {
-    @ObservedObject var downloads: SteamDownloadManager
-    @ObservedObject var processManager: ProcessManager
+    @ObservedObject var downloads: DownloadManager
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Downloads").textStyle(.heading)
                 Spacer()
-                Text("\(downloads.queue.count + (processManager.epicInstalling ? 1 : 0))").textStyle(.meta, Theme.ash)
+                Text("\(downloads.queue.count)").textStyle(.meta, Theme.ash)
             }
             .padding(.horizontal, 18)
             .padding(.top, 16)
             .padding(.bottom, 12)
             Rule(color: Theme.ruleStrong)
-            if downloads.queue.isEmpty && !processManager.epicInstalling {
+            if downloads.queue.isEmpty {
                 Text("Nothing in the queue")
                     .textStyle(.body, Theme.ash)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -120,15 +119,6 @@ struct DownloadsPanel: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        if processManager.epicInstalling {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("Epic install").font(Typo.font(15, .medium)).foregroundStyle(Theme.bone)
-                                Text(processManager.epicInstallProgress).textStyle(.meta, Theme.ash).lineLimit(1)
-                                ProgressLine(value: nil, height: 2)
-                            }
-                            .padding(18)
-                            Rule()
-                        }
                         ForEach(Array(downloads.queue.enumerated()), id: \.element.id) { index, item in
                             QueueRow(item: item, isFirst: index == 0, isLast: index == downloads.queue.count - 1, downloads: downloads)
                         }
@@ -146,7 +136,7 @@ private struct QueueRow: View {
     let item: DownloadQueueItem
     let isFirst: Bool
     let isLast: Bool
-    @ObservedObject var downloads: SteamDownloadManager
+    @ObservedObject var downloads: DownloadManager
 
     var body: some View {
         VStack(spacing: 0) {
@@ -160,7 +150,7 @@ private struct QueueRow: View {
                         Text(item.name).font(Typo.font(15, .medium)).tracking(-0.3).foregroundStyle(Theme.bone).lineLimit(1)
                         if item.pubfileID != nil { Text("Workshop").textStyle(.label, Theme.ash) }
                     }
-                    Text(DownloadText.status(item))
+                    Text(DownloadText.lines(item))
                         .textStyle(.meta, item.isFailed ? Theme.alert : Theme.ash)
                         .lineLimit(2)
                     if item.state == .downloading || item.state == .paused {
