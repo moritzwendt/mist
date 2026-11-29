@@ -373,12 +373,31 @@ struct AccountAvatar: View {
 struct Readout: View {
     let label: String
     let value: String
+    var action: (() -> Void)? = nil
+    @State private var hovering = false
 
     var body: some View {
+        if let action {
+            Button(action: action) { content.contentShape(Rectangle()) }
+                .buttonStyle(.plain)
+                .onHover { hovering = $0 }
+        } else {
+            content
+        }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(label).textStyle(.meta, Theme.ash)
+            HStack(spacing: 5) {
+                Text(label).textStyle(.meta, hovering ? Theme.bone : Theme.ash).lineLimit(1)
+                if action != nil {
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(hovering ? Theme.bone : Theme.smoke)
+                }
+            }
             Text(value)
-                .textStyle(.heading)
+                .textStyle(.heading, hovering ? Color.white : Theme.bone)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
         }

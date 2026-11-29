@@ -177,6 +177,10 @@ enum Format {
         return formatter.localizedString(for: date, relativeTo: Date())
     }
 
+    static func count(_ n: Int) -> String {
+        n.formatted(.number.grouping(.automatic))
+    }
+
     static func percent(_ value: Double) -> String {
         "\(Int((value * 100).rounded()))%"
     }

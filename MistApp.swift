@@ -1488,90 +1488,6 @@ enum SteamLibraryService {
         try await RelayManager.achievements(appid: appid)
     }
 
-    // Global unlock rarity — what fraction of ALL owners have each achievement.
-    // Public, keyless. Keyed by apiname, so it joins directly onto the per-user
-    // list from fetchAchievements. Returns [apiname: percent].
-    static func fetchGlobalAchievementPercents(appid: String) async -> [String: Double] {
-        var comps = URLComponents(string: "https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/")!
-        comps.queryItems = [URLQueryItem(name: "gameid", value: appid)]
-        guard let url = comps.url,
-              let (data, response) = try? await URLSession.shared.data(from: url),
-              let http = response as? HTTPURLResponse, http.statusCode == 200 else { return [:] }
-        struct Resp: Decodable {
-            struct Entry: Decodable { let name: String; let percent: Double }
-            struct Inner: Decodable { let achievements: [Entry]? }
-            let achievementpercentages: Inner?
-        }
-        guard let decoded = try? JSONDecoder().decode(Resp.self, from: data) else { return [:] }
-        var map: [String: Double] = [:]
-        for e in decoded.achievementpercentages?.achievements ?? [] { map[e.name] = e.percent }
-        return map
-    }
-
-    // Real achievement icons. Steam's client-protocol schema (what the relay reads
-    // for viewing/unlocking) carries only name/description/hidden — no icon fields
-    // at all, confirmed by dumping a live schema — and the Web API's schema
-    // endpoint that DOES include icons (ISteamUserStats/GetSchemaForGame) requires
-    // a per-developer Web API key, which Mist deliberately doesn't ask users for.
-    // The public, keyless community stats page lists the same game's achievements
-    // with real icon URLs, in the same order the schema defines them in — so we
-    // scrape that ordering and zip it onto the relay's list positionally. Global,
-    // not per-user (same icon for everyone), so this needs no login either.
-    static func fetchAchievementIcons(appid: String) async -> [String] {
-        guard let url = URL(string: "https://steamcommunity.com/stats/\(appid)/achievements/"),
-              let (data, response) = try? await URLSession.shared.data(from: url),
-              let http = response as? HTTPURLResponse, http.statusCode == 200,
-              let html = String(data: data, encoding: .utf8) else { return [] }
-        // Each achievement row embeds one icon <img src="https://.../community_assets/images/apps/<appid>/<hash>.jpg">.
-        guard let regex = try? NSRegularExpression(
-            pattern: #"https://[^"']+/community_assets/images/apps/\#(appid)/[a-fA-F0-9]+\.jpg"#
-        ) else { return [] }
-        let ns = html as NSString
-        var urls: [String] = []
-        var seen = Set<String>()
-        for m in regex.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
-            let u = ns.substring(with: m.range)
-            if seen.insert(u).inserted { urls.append(u) }
-        }
-        return urls
-    }
-
-    // Browse an app's Workshop. Uses the logged-in user's access_token (the same
-    // webapi token GetOwnedGames/GetPlayerAchievements accept). If Steam rejects
-    // it, throws — the caller keeps the manual URL/ID install path as a fallback.
-    // query_type 3 = RankedByTrend (what the Workshop "Popular" tab shows).
-    static func fetchWorkshopItems(appid: String, accessToken: String, page: Int = 1,
-                                   search: String = "") async throws -> [WorkshopBrowseItem] {
-        var comps = URLComponents(string: "https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/")!
-        var items = [
-            URLQueryItem(name: "access_token", value: accessToken),
-            URLQueryItem(name: "appid", value: appid),
-            URLQueryItem(name: "numperpage", value: "30"),
-            URLQueryItem(name: "page", value: String(page)),
-            URLQueryItem(name: "query_type", value: search.isEmpty ? "3" : "12"),
-            URLQueryItem(name: "return_metadata", value: "true"),
-            URLQueryItem(name: "return_previews", value: "true"),
-            URLQueryItem(name: "return_short_description", value: "true"),
-            URLQueryItem(name: "filetype", value: "0"),
-        ]
-        if !search.isEmpty { items.append(URLQueryItem(name: "search_text", value: search)) }
-        comps.queryItems = items
-        let (data, response) = try await URLSession.shared.data(from: comps.url!)
-        guard let http = response as? HTTPURLResponse else {
-            throw SteamAuthError(message: "Couldn't reach the Steam Workshop.")
-        }
-        guard http.statusCode == 200 else {
-            throw SteamAuthError(message: "Steam wouldn't authorize a Workshop search (HTTP \(http.statusCode)). You can still install items by ID below.")
-        }
-        struct Resp: Decodable {
-            struct Inner: Decodable { let publishedfiledetails: [WorkshopBrowseItem]? }
-            let response: Inner?
-        }
-        let decoded = try JSONDecoder().decode(Resp.self, from: data)
-        // Only items that actually resolved (result == 1) and aren't hidden.
-        return (decoded.response?.publishedfiledetails ?? []).filter { $0.result == 1 }
-    }
-
     // Search the whole Steam catalog — not just what the user owns — so Mist can
     // show games to browse/wishlist even if they're not installed or owned. Public,
     // keyless; the same endpoint store.steampowered.com's own search box calls.
@@ -1604,26 +1520,6 @@ enum SteamLibraryService {
         let decoded = try JSONDecoder().decode(FeaturedCategoriesResponse.self, from: data)
         return [decoded.specials, decoded.top_sellers, decoded.new_releases, decoded.coming_soon].compactMap { $0 }
     }
-
-    // Public store metadata (description, tags) — no login needed, same endpoint
-    // the store page itself uses.
-    static func fetchAppDetails(appid: String) async throws -> SteamAppDetails {
-        var comps = URLComponents(string: "https://store.steampowered.com/api/appdetails")!
-        comps.queryItems = [
-            URLQueryItem(name: "appids", value: appid),
-            URLQueryItem(name: "l", value: "english"),
-        ]
-        let (data, response) = try await URLSession.shared.data(from: comps.url!)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw SteamAuthError(message: "Couldn't load the store page for this game.")
-        }
-        struct Wrapper: Decodable { let success: Bool; let data: SteamAppDetails? }
-        let decoded = try JSONDecoder().decode([String: Wrapper].self, from: data)
-        guard let wrapper = decoded[appid], wrapper.success, let details = wrapper.data else {
-            throw SteamAuthError(message: "No store page found for this game.")
-        }
-        return details
-    }
 }
 
 struct SteamAchievement: Identifiable, Decodable {
@@ -1631,14 +1527,12 @@ struct SteamAchievement: Identifiable, Decodable {
     let apiname: String
     let achieved: Int
     let unlocktime: Int?
-    let name: String?
-    let description: String?
-    // Joined in from GetGlobalAchievementPercentagesForApp after fetch (not part
-    // of the GetPlayerAchievements response, so it's a mutable overlay).
+    var name: String?
+    var description: String?
     var globalPercent: Double? = nil
-    // Joined in from fetchAchievementIcons after fetch — see that function for why
-    // this can't come from the relay/client-protocol schema.
     var iconURL: String? = nil
+    var iconGrayURL: String? = nil
+    var hidden = false
 
     private enum CodingKeys: String, CodingKey {
         case apiname, achieved, unlocktime, name, description
@@ -1657,28 +1551,6 @@ struct SteamAchievement: Identifiable, Decodable {
         guard achieved == 1, let t = unlocktime, t > 0 else { return false }
         return Date().timeIntervalSince1970 - Double(t) < 600
     }
-}
-
-struct SteamAppDetails: Decodable {
-    struct Genre: Decodable { let description: String }
-    struct Screenshot: Decodable { let id: Int; let path_full: String? }
-    struct Release: Decodable { let date: String? }
-    let short_description: String?
-    let genres: [Genre]?
-    let developers: [String]?
-    let publishers: [String]?
-    let screenshots: [Screenshot]?
-    let release_date: Release?
-
-    var genreNames: [String] { (genres ?? []).map(\.description) }
-    var developerName: String? { developers?.first ?? publishers?.first }
-    // Steam returns "8 Jun, 2021" etc.; pull a year if present.
-    var releaseYear: String? {
-        guard let d = release_date?.date else { return nil }
-        if let m = d.range(of: #"\d{4}"#, options: .regularExpression) { return String(d[m]) }
-        return nil
-    }
-    var screenshotURLs: [String] { (screenshots ?? []).compactMap(\.path_full) }
 }
 
 struct FeaturedCategoriesResponse: Decodable {
@@ -1794,10 +1666,15 @@ enum EpicPromotionsService {
     }
 }
 
+struct WorkshopPage {
+    let items: [WorkshopBrowseItem]
+    let total: Int?
+}
+
 struct WorkshopBrowseItem: Identifiable, Decodable {
     var id: String { publishedfileid }
     let publishedfileid: String
-    let result: Int
+    let result: Int?
     let title: String?
     let short_description: String?
     let preview_url: String?
@@ -1805,6 +1682,22 @@ struct WorkshopBrowseItem: Identifiable, Decodable {
     let time_updated: Int?
     let subscriptions: Int?
     let favorited: Int?
+    let views: Int?
+    let star_rating: Int?
+    let total_votes: Int?
+    let num_comments_public: Int?
+    let tags: [Tag]?
+
+    struct Tag: Decodable { let tag: String?; let display_name: String? }
+
+    var tagNames: [String] { (tags ?? []).compactMap { $0.display_name ?? $0.tag } }
+
+    var stars: Int? {
+        guard let stars = star_rating, stars > 0, (total_votes ?? 0) > 0 else { return nil }
+        return min(stars, 5)
+    }
+
+    var updatedDate: Date? { time_updated.map { Date(timeIntervalSince1970: TimeInterval($0)) } }
 
     var sizeFormatted: String? {
         guard let s = file_size, let bytes = Int64(s), bytes > 0 else { return nil }

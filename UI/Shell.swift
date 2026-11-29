@@ -74,11 +74,12 @@ enum Destination: Hashable {
 }
 
 enum DetailTab: String, CaseIterable, Hashable {
-    case overview, achievements, cloud, workshop, options
+    case overview, performance, achievements, cloud, workshop, options
 
     var title: String {
         switch self {
         case .overview: return "Overview"
+        case .performance: return "Performance"
         case .achievements: return "Achievements"
         case .cloud: return "Cloud saves"
         case .workshop: return "Workshop"
@@ -212,6 +213,7 @@ struct Shell: View {
     @State private var pendingSwitch: PendingSwitch?
     @State private var pendingPick: ExecutablePick?
     @State private var paletteOpen = false
+    @State private var mediaOpen = false
     @State private var webPage: WebPage?
     @State private var finishedGame: Game?
     @State private var focusIndex = 0
@@ -293,22 +295,25 @@ struct Shell: View {
                 }
                 .transition(.opacity)
             }
-            TopBar(
-                destinations: navDestinations,
-                selected: path.isEmpty ? destination : nil,
-                canGoBack: !path.isEmpty || showSession,
-                query: searchBinding,
-                searchPrompt: destination == .store ? "Search Steam" : "Search library",
-                showsSearch: showsSearch,
-                downloads: downloads,
-                processManager: processManager,
-                accountName: accountName,
-                avatarURL: steamAuth.isLoggedIn ? steamAuth.avatarURL : nil,
-                accountSelected: destination == .settings && path.isEmpty,
-                onSelect: navigate,
-                onBack: goBack,
-                onAccount: { navigate(.settings) }
-            )
+            if !mediaOpen {
+                TopBar(
+                    destinations: navDestinations,
+                    selected: path.isEmpty ? destination : nil,
+                    canGoBack: !path.isEmpty || showSession,
+                    query: searchBinding,
+                    searchPrompt: destination == .store ? "Search Steam" : "Search library",
+                    showsSearch: showsSearch,
+                    downloads: downloads,
+                    processManager: processManager,
+                    accountName: accountName,
+                    avatarURL: steamAuth.isLoggedIn ? steamAuth.avatarURL : nil,
+                    accountSelected: destination == .settings && path.isEmpty,
+                    onSelect: navigate,
+                    onBack: goBack,
+                    onAccount: { navigate(.settings) }
+                )
+                .transition(.opacity)
+            }
         }
         .overlay(alignment: .bottom) {
             ActivityCapsule(
@@ -371,7 +376,9 @@ struct Shell: View {
                 rendererLabel: rendererLabel(game),
                 commands: commands,
                 onInstallWorkshop: { pubfileID in installWorkshopItem(pubfileID, for: game) },
-                onOpenSettings: { navigate(.settings) }
+                onOpenSettings: { navigate(.settings) },
+                onOpenURL: { url in webPage = WebPage(url: url) },
+                mediaOpen: $mediaOpen
             )
         } else {
             EmptyMessage(title: "This game is gone", message: "It's no longer in your library.")
