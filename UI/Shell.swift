@@ -99,6 +99,12 @@ struct ExecutablePick: Identifiable {
     let relocatingID: String?
 }
 
+struct PendingSwitch {
+    let game: Game
+    let mode: ProcessManager.LaunchMode
+    let runningName: String
+}
+
 struct WebPage: Identifiable {
     let url: URL
     var id: String { url.absoluteString }
@@ -202,6 +208,7 @@ struct Shell: View {
     @State private var facet: LibraryFacet = .all
     @State private var featuredKey: String?
     @State private var pendingRemoval: Game?
+    @State private var pendingSwitch: PendingSwitch?
     @State private var pendingPick: ExecutablePick?
     @State private var paletteOpen = false
     @State private var webPage: WebPage?
@@ -244,11 +251,14 @@ struct Shell: View {
             ))
             .modifier(ShellPresentations(
                 pendingRemoval: $pendingRemoval,
+                pendingSwitch: $pendingSwitch,
                 pendingPick: $pendingPick,
                 webPage: $webPage,
                 onRemove: performRemoval,
+                onSwitch: performSwitch,
                 onSavePick: savePick
             ))
+            .onChange(of: processManager.phase) { _, phase in handlePhase(phase) }
             .focusedSceneValue(\.mistRescan, { library.scan() })
             .focusedSceneValue(\.mistSettings, { navigate(.settings) })
             .focusedSceneValue(\.mistUpdates, {
@@ -469,6 +479,14 @@ struct Shell: View {
                 }
             },
             launch: { game, mode in
+                if processManager.isActive, let running = processManager.currentGame {
+                    if running == game {
+                        withAnimation(.easeOut(duration: 0.25)) { showSession = true }
+                    } else {
+                        pendingSwitch = PendingSwitch(game: game, mode: mode, runningName: running.name)
+                    }
+                    return
+                }
                 withAnimation(.easeOut(duration: 0.25)) { showSession = true }
                 processManager.launchGame(game, mode: mode)
             },
@@ -549,6 +567,22 @@ struct Shell: View {
         downloads.enqueueWorkshopItem(appid: game.id, pubfileID: pubfileID, gameName: game.name,
                                       steamAccountName: steamAuth.accountName) {
             library.scan()
+        }
+    }
+
+    private func performSwitch(_ pending: PendingSwitch) {
+        withAnimation(.easeOut(duration: 0.25)) { showSession = true }
+        processManager.switchGame(to: pending.game, mode: pending.mode)
+    }
+
+    private func handlePhase(_ phase: ProcessManager.LaunchPhase) {
+        switch phase {
+        case .idle:
+            withAnimation(.easeOut(duration: 0.2)) { showSession = false }
+        case .failed:
+            withAnimation(.easeOut(duration: 0.2)) { showSession = true }
+        case .preparing, .running, .ended:
+            break
         }
     }
 
@@ -852,13 +886,24 @@ private struct ShellLifecycle: ViewModifier {
 
 private struct ShellPresentations: ViewModifier {
     @Binding var pendingRemoval: Game?
+    @Binding var pendingSwitch: PendingSwitch?
     @Binding var pendingPick: ExecutablePick?
     @Binding var webPage: WebPage?
     let onRemove: (Game) -> Void
+    let onSwitch: (PendingSwitch) -> Void
     let onSavePick: (ExecutablePick, String) -> Void
 
     func body(content: Content) -> some View {
         content
+            .alert(switchTitle, isPresented: switchBinding, presenting: pendingSwitch) { pending in
+                Button("Stop and play", role: .destructive) {
+                    pendingSwitch = nil
+                    onSwitch(pending)
+                }
+                Button("Cancel", role: .cancel) { pendingSwitch = nil }
+            } message: { _ in
+                Text("Unsaved progress will be lost.")
+            }
             .alert(removalTitle, isPresented: removalBinding, presenting: pendingRemoval) { game in
                 Button(game.removalVerb, role: .destructive) {
                     onRemove(game)
@@ -886,6 +931,15 @@ private struct ShellPresentations: ViewModifier {
     private var removalTitle: String {
         guard let game = pendingRemoval else { return "" }
         return "\(game.removalVerb) \(game.name)?"
+    }
+
+    private var switchTitle: String {
+        guard let pending = pendingSwitch else { return "" }
+        return "Stop \(pending.runningName) and play \(pending.game.name)?"
+    }
+
+    private var switchBinding: Binding<Bool> {
+        Binding(get: { pendingSwitch != nil }, set: { if !$0 { pendingSwitch = nil } })
     }
 
     private var removalBinding: Binding<Bool> {

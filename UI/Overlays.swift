@@ -149,7 +149,13 @@ struct SessionView: View {
             LinearGradient(colors: [.clear, .black], startPoint: .center, endPoint: .bottom)
             VStack(alignment: .leading, spacing: 0) {
                 Spacer()
-                if processManager.isRunning { running } else { ended }
+                switch processManager.phase {
+                case .preparing: live(starting: true)
+                case .running: live(starting: false)
+                case .failed(let message): failed(message)
+                case .ended: ended
+                case .idle: EmptyView()
+                }
                 log.padding(.top, 48)
             }
             .padding(.horizontal, Space.page)
@@ -157,22 +163,24 @@ struct SessionView: View {
         }
     }
 
-    private var running: some View {
+    private func live(starting: Bool) -> some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let elapsed = processManager.launchedAt.map { context.date.timeIntervalSince($0) } ?? 0
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
                     Dot()
-                    Text(elapsed < 2.5 ? "Starting" : "Playing now").textStyle(.meta, Theme.bone.opacity(0.8))
+                    Text(starting ? "Starting" : "Playing now").textStyle(.meta, Theme.bone.opacity(0.8))
                 }
                 Text(processManager.currentGame?.name ?? "Game")
                     .textStyle(.stage)
                     .lineLimit(2)
                     .minimumScaleFactor(0.45)
                     .padding(.top, 12)
-                Text(Format.clock(elapsed))
-                    .textStyle(.timer, Theme.bone.opacity(0.9))
-                    .padding(.top, 4)
+                if !starting {
+                    Text(Format.clock(elapsed))
+                        .textStyle(.timer, Theme.bone.opacity(0.9))
+                        .padding(.top, 4)
+                }
                 if let game = processManager.currentGame {
                     Text(rendererLabel(game)).textStyle(.meta, Theme.ash).padding(.top, 6)
                 }
@@ -185,6 +193,25 @@ struct SessionView: View {
                 }
                 .padding(.top, 30)
             }
+        }
+    }
+
+    private func failed(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Couldn't start").textStyle(.meta, Theme.alert)
+            Text(processManager.currentGame?.name ?? "Game")
+                .textStyle(.stage)
+                .lineLimit(2)
+                .minimumScaleFactor(0.45)
+                .padding(.top, 12)
+            Text(message)
+                .textStyle(.heading, Theme.ash)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 680, alignment: .leading)
+                .padding(.top, 10)
+            Button("Done", action: onMinimize)
+                .buttonStyle(.solidLarge)
+                .padding(.top, 30)
         }
     }
 

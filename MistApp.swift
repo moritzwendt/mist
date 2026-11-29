@@ -2920,14 +2920,27 @@ struct D3DMetalProvider {
 // MARK: - Wine/Game Process Manager
 
 class ProcessManager: ObservableObject {
-    @Published var isRunning = false
+    enum LaunchPhase: Equatable {
+        case idle
+        case preparing
+        case running
+        case failed(String)
+        case ended
+    }
+
+    @Published private(set) var phase: LaunchPhase = .idle
     @Published var currentGame: Game?
     @Published var outputLog: String = ""
     @Published var launchedAt: Date?      // when the current/last session started
     @Published var endedAt: Date?         // when it ended (for the session summary)
 
+    var isRunning: Bool { phase == .running }
+    var isActive: Bool { phase == .preparing || phase == .running }
+
     private var process: Process?
     private var dialogKillerTimer: Timer?
+    private var session = 0
+    private var pendingLaunch: (session: Int, game: Game, mode: LaunchMode)?
     private let library: GameLibrary
 
     init(library: GameLibrary) {
@@ -2941,9 +2954,50 @@ class ProcessManager: ObservableObject {
     }
 
     func launchGame(_ game: Game, mode: LaunchMode = .normal) {
-        currentGame = game
-        outputLog = "Launching \(game.name) [\(mode.rawValue)]...\n"
+        guard !isActive else { return }
+        beginSession(game, mode: mode)
+        performLaunch(game, mode: mode)
+    }
 
+    func switchGame(to game: Game, mode: LaunchMode = .normal) {
+        let previous = phase == .running ? process : nil
+        beginSession(game, mode: mode)
+        guard let previous, previous.isRunning else {
+            performLaunch(game, mode: mode)
+            return
+        }
+        let token = session
+        pendingLaunch = (token, game, mode)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            previous.terminate()
+            MistEnv.killWineserver()
+            previous.waitUntilExit()
+            DispatchQueue.main.async { self?.launchPending(token) }
+        }
+    }
+
+    private func launchPending(_ token: Int) {
+        guard session == token, let next = pendingLaunch, next.session == token else { return }
+        pendingLaunch = nil
+        performLaunch(next.game, mode: next.mode)
+    }
+
+    private func beginSession(_ game: Game, mode: LaunchMode) {
+        session += 1
+        pendingLaunch = nil
+        currentGame = game
+        launchedAt = nil
+        endedAt = nil
+        phase = .preparing
+        outputLog = "Launching \(game.name) [\(mode.rawValue)]...\n"
+    }
+
+    private func fail(_ message: String) {
+        outputLog += "ERROR: \(message)\n"
+        phase = .failed(message)
+    }
+
+    private func performLaunch(_ game: Game, mode: LaunchMode) {
         switch game.source {
         case .steam, .custom:
             // Steam games (and custom apps) always run their .exe directly under
@@ -2964,6 +3018,10 @@ class ProcessManager: ObservableObject {
             case .normal, .gptk:
                 // Use legendary for the launch (handles Epic auth / cloud saves),
                 // pointing it at D3DMetal (GPTK/CrossOver) when available (reliable for D3D12).
+                guard FileManager.default.isExecutableFile(atPath: legendaryPath) else {
+                    fail("The Epic launcher (legendary) isn't installed.")
+                    return
+                }
                 let provider = D3DMetalProvider.detect()
                 let wineBin = provider?.wineBin ?? MistEnv.wineBinary.path
                 var env: [String: String]
@@ -2996,7 +3054,7 @@ class ProcessManager: ObservableObject {
         let exe: String
         if game.source == .custom {
             guard let customExe = game.customExePath, FileManager.default.fileExists(atPath: customExe) else {
-                outputLog += "ERROR: \(game.name)'s app is missing — it may have been moved or deleted. Use \"Locate…\" to point Mist at it again.\n"
+                fail("The app was moved or deleted. Use Locate to point Mist at it again.")
                 return
             }
             exe = customExe
@@ -3004,7 +3062,8 @@ class ProcessManager: ObservableObject {
         } else {
             guard FileManager.default.fileExists(atPath: game.installDir),
                   let found = findMainExe(in: game.installDir) else {
-                outputLog += "ERROR: couldn't find the game's executable in \(game.installDir)\n"
+                outputLog += "Install folder: \(game.installDir)\n"
+                fail("Couldn't find the game's executable.")
                 return
             }
             exe = found
@@ -3047,7 +3106,9 @@ class ProcessManager: ObservableObject {
         // process starts — gbe_fork reads steam_settings/achievements.json once at
         // init, so the schema must already be on disk or the game's achievement
         // calls that session are silently dropped.
+        let token = session
         Task { @MainActor in
+            guard self.session == token else { return }
             var gameEnv = env
             do {
                 try GBEManager.deploy(gameDir: g.installDir, appid: g.id)
@@ -3059,6 +3120,7 @@ class ProcessManager: ObservableObject {
             } catch {
                 self.outputLog += "Achievements: emulator setup skipped (\(error.localizedDescription)).\n\n"
             }
+            guard self.session == token else { return }
             start(gameEnv)
         }
     }
@@ -3066,15 +3128,21 @@ class ProcessManager: ObservableObject {
     // After a Steam game (run through gbe_fork) exits, push any achievements it
     // recorded locally to the real profile via the relay. Best-effort + async.
     private func syncAchievements(for game: Game) {
+        let token = session
         Task { @MainActor in
             let unlocked = GBEManager.locallyUnlocked(gameDir: game.installDir, appid: game.id)
             guard !unlocked.isEmpty else { return }
-            self.outputLog += "\nSyncing \(unlocked.count) achievement(s) to your Steam profile…\n"
+            self.appendLog("\nSyncing \(unlocked.count) achievement(s) to your Steam profile…\n", session: token)
             for apiname in unlocked {
                 let ok = (try? await RelayManager.unlock(appid: game.id, apiname: apiname)) ?? false
-                self.outputLog += ok ? "  ✓ \(apiname)\n" : "  ✗ \(apiname) (couldn't sync)\n"
+                self.appendLog(ok ? "  ✓ \(apiname)\n" : "  ✗ \(apiname) (couldn't sync)\n", session: token)
             }
         }
+    }
+
+    private func appendLog(_ text: String, session token: Int) {
+        guard session == token else { return }
+        outputLog += text
     }
 
     // Launch via Apple's Game Porting Toolkit (D3DMetal) in a dedicated prefix, so
@@ -3083,8 +3151,7 @@ class ProcessManager: ObservableObject {
     private func launchGameGPTK(_ game: Game) {
         let fm = FileManager.default
         guard let provider = D3DMetalProvider.detect() else {
-            outputLog += "ERROR: D3DMetal isn't available.\n"
-                + "Install Apple's Game Porting Toolkit, or CrossOver, to run D3D11/D3D12 games.\n"
+            fail("D3DMetal isn't available. Install Game Porting Toolkit or CrossOver.")
             return
         }
         // Dedicated prefix per provider, so its (different) Wine never reconfigures
@@ -3130,7 +3197,8 @@ class ProcessManager: ObservableObject {
         }
 
         guard let exe = findMainExe(in: game.installDir) else {
-            outputLog += "ERROR: couldn't find the game's executable in \(game.installDir)\n"
+            outputLog += "Install folder: \(game.installDir)\n"
+            fail("Couldn't find the game's executable.")
             return
         }
         outputLog += "Exe: \(exe)\nRenderer: D3DMetal (\(provider.name))\n\n"
@@ -3201,10 +3269,7 @@ class ProcessManager: ObservableObject {
                             env: [String: String], cwd: URL? = nil,
                             waitForWineserverAfter: Bool = false,
                             onExit: (() -> Void)? = nil) {
-        isRunning = true
-        launchedAt = Date()
-        endedAt = nil
-
+        let token = session
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: path)
         proc.arguments = arguments
@@ -3235,13 +3300,16 @@ class ProcessManager: ObservableObject {
 
             let finish = {
                 DispatchQueue.main.async {
-                    self?.outputLog += "\n[Process exited with code \(p.terminationStatus)]\n"
-                    self?.isRunning = false
-                    self?.endedAt = Date()
-                    // currentGame is kept so the running view can show a session
-                    // summary; it's replaced on the next launch.
-                    self?.dialogKillerTimer?.invalidate()
-                    self?.dialogKillerTimer = nil
+                    guard let self else { return }
+                    if self.session == token {
+                        self.outputLog += "\n[Process exited with code \(p.terminationStatus)]\n"
+                        self.phase = .ended
+                        self.endedAt = Date()
+                        // currentGame is kept so the running view can show a session
+                        // summary; it's replaced on the next launch.
+                        self.dialogKillerTimer?.invalidate()
+                        self.dialogKillerTimer = nil
+                    }
                     onExit?()
                 }
             }
@@ -3258,15 +3326,28 @@ class ProcessManager: ObservableObject {
         do {
             try proc.run()
             process = proc
+            launchedAt = Date()
+            endedAt = nil
+            phase = .running
         } catch {
-            isRunning = false
-            outputLog = "Failed to launch: \(error.localizedDescription)"
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            fail("Couldn't start: \(error.localizedDescription)")
         }
     }
 
     func stop() {
-        process?.terminate()
-        DispatchQueue.global().async { MistEnv.killWineserver() }
+        pendingLaunch = nil
+        switch phase {
+        case .preparing:
+            session += 1
+            phase = .idle
+        case .running:
+            process?.terminate()
+            DispatchQueue.global().async { MistEnv.killWineserver() }
+        case .idle, .failed, .ended:
+            break
+        }
     }
 
     // MARK: - Epic Games via Legendary

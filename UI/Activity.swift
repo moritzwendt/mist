@@ -21,7 +21,7 @@ struct ActivityCapsule: View {
     }
 
     private var mode: Mode? {
-        if processManager.isRunning, let game = processManager.currentGame, !sessionVisible { return .running(game) }
+        if processManager.isActive, let game = processManager.currentGame, !sessionVisible { return .running(game) }
         if let finishedGame { return .finished(finishedGame) }
         return nil
     }
@@ -65,7 +65,8 @@ struct ActivityCapsule: View {
                     let elapsed = processManager.launchedAt.map { context.date.timeIntervalSince($0) } ?? 0
                     HStack(spacing: 8) {
                         Dot()
-                        Text("Running  \(Format.clock(elapsed))").textStyle(.meta, Theme.ash)
+                        Text(processManager.isRunning ? "Running  \(Format.clock(elapsed))" : "Starting")
+                            .textStyle(.meta, Theme.ash)
                     }
                 }
             }
