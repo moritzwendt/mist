@@ -739,6 +739,8 @@ class GameLibrary: ObservableObject {
         // hang blocks scan() indefinitely, which also silently prevents the Steam
         // side of this same scan from ever completing — bail out early instead.
         guard fm.isExecutableFile(atPath: legendaryPath) else { return games }
+        let epicUser = fm.homeDirectoryForCurrentUser.appendingPathComponent(".config/legendary/user.json")
+        guard fm.fileExists(atPath: epicUser.path) else { return games }
 
         // 1. Get all owned games from legendary (includes uninstalled)
         let proc = Process()
