@@ -25,6 +25,8 @@ BUNDLE_RESOURCES = $(BUNDLE_CONTENTS)/Resources
 TOOLS_APP = Mist.app/Contents/Resources/tools
 TOOLS_SENTINEL = $(TOOLS_APP)/AchievementRelay
 
+SWIFT_SOURCES = MistApp.swift $(wildcard UI/*.swift)
+
 all: app
 
 # ── Developer targets (git-clone workflow) ────────────────────────────
@@ -41,9 +43,9 @@ tools:
 $(TOOLS_SENTINEL):
 	tools/build-tools.sh "$(TOOLS_APP)"
 
-Mist.app/Contents/MacOS/Mist: MistApp.swift $(TOOLS_SENTINEL) Mist.icns
+Mist.app/Contents/MacOS/Mist: $(SWIFT_SOURCES) $(TOOLS_SENTINEL) Mist.icns
 	@mkdir -p Mist.app/Contents/MacOS Mist.app/Contents/Resources
-	swiftc -O -parse-as-library -target arm64-apple-macos14 -o $@ $<
+	swiftc -O -parse-as-library -target arm64-apple-macos14 -o $@ $(SWIFT_SOURCES)
 	@cp Mist.icns Mist.app/Contents/Resources/Mist.icns
 	@echo '<?xml version="1.0" encoding="UTF-8"?>' > Mist.app/Contents/Info.plist
 	@echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' >> Mist.app/Contents/Info.plist
@@ -69,7 +71,7 @@ bundle: Mist.icns
 	rm -rf dist/
 	mkdir -p "$(BUNDLE_MACOS)" "$(BUNDLE_RESOURCES)"
 	# Compile Swift app
-	swiftc -O -parse-as-library -target arm64-apple-macos14 -o "$(BUNDLE_MACOS)/Mist" MistApp.swift
+	swiftc -O -parse-as-library -target arm64-apple-macos14 -o "$(BUNDLE_MACOS)/Mist" $(SWIFT_SOURCES)
 	# Info.plist
 	@echo '<?xml version="1.0" encoding="UTF-8"?>' > "$(BUNDLE_CONTENTS)/Info.plist"
 	@echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' >> "$(BUNDLE_CONTENTS)/Info.plist"

@@ -13,4 +13,4 @@ jobs:
       - name: Compile Swift app
         # Same flags as the Makefile 'app'/'bundle' targets. This gates the
         # build so a broken MistApp.swift can't land unnoticed.
-        run: swiftc -O -parse-as-library -o /tmp/Mist MistApp.swift
+        run: swiftc -O -parse-as-library -o /tmp/Mist MistApp.swift UI/*.swift
