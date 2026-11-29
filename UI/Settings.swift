@@ -1,6 +1,187 @@
 import SwiftUI
 import AppKit
 
+struct SettingsWindow: View {
+    let store: MistStore
+    @AppStorage("settingsTab") private var tab = SettingsTab.accounts.rawValue
+
+    var body: some View {
+        TabView(selection: $tab) {
+            AccountsSettings(steamAuth: store.steamAuth, processManager: store.processManager, library: store.library)
+                .tabItem { Label("Accounts", systemImage: "person.crop.circle") }
+                .tag(SettingsTab.accounts.rawValue)
+            GeneralSettings(updater: store.updater)
+                .tabItem { Label("General", systemImage: "gearshape") }
+                .tag(SettingsTab.general.rawValue)
+            GraphicsSettings()
+                .tabItem { Label("Graphics", systemImage: "cpu") }
+                .tag(SettingsTab.graphics.rawValue)
+            StorageSettings(library: store.library)
+                .tabItem { Label("Storage", systemImage: "internaldrive") }
+                .tag(SettingsTab.storage.rawValue)
+            UpdatesSettings(updater: store.updater)
+                .tabItem { Label("Updates", systemImage: "arrow.down.circle") }
+                .tag(SettingsTab.updates.rawValue)
+        }
+        .frame(width: 640, height: 540)
+        .preferredColorScheme(.dark)
+        .tint(Theme.signal)
+    }
+}
+
+private struct SettingsForm<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        Form(content: content)
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .background(Theme.canvas)
+    }
+}
+
+private struct AccountsSettings: View {
+    @ObservedObject var steamAuth: SteamAuthManager
+    @ObservedObject var processManager: ProcessManager
+    @ObservedObject var library: GameLibrary
+    @State private var connectingSteam = false
+    @State private var connectingEpic = false
+
+    var body: some View {
+        SettingsForm {
+            Section {
+                if steamAuth.isLoggedIn {
+                    LabeledContent {
+                        HStack(spacing: Space.s) {
+                            Button("Profile") { openProfile() }
+                            Button("Sign Out") { steamAuth.logOut() }
+                        }
+                    } label: {
+                        AccountLabel(name: steamAuth.personaName.isEmpty ? steamAuth.accountName : steamAuth.personaName,
+                                     detail: steamAuth.accountName, avatarURL: steamAuth.avatarURL)
+                    }
+                } else {
+                    LabeledContent("Not connected") {
+                        Button(connectingSteam ? "Cancel" : "Connect…") {
+                            connectingSteam.toggle()
+                            if !connectingSteam { steamAuth.stopPolling() }
+                        }
+                    }
+                    if connectingSteam {
+                        SteamSignInPanel(auth: steamAuth)
+                            .padding(.vertical, Space.s)
+                    }
+                }
+                if let error = library.lastError {
+                    Text(error).textStyle(.callout, Theme.negative)
+                }
+            } header: {
+                Text("Steam")
+            }
+
+            Section {
+                if processManager.epicLoggedIn {
+                    LabeledContent {
+                        Button("Sign Out") { processManager.epicLogOut() }
+                    } label: {
+                        AccountLabel(name: processManager.epicUsername, detail: "Epic Games", avatarURL: nil)
+                    }
+                } else {
+                    LabeledContent("Not connected") {
+                        Button(connectingEpic ? "Cancel" : "Connect…") { connectingEpic.toggle() }
+                    }
+                    if connectingEpic {
+                        EpicSignInPanel(processManager: processManager)
+                            .padding(.vertical, Space.s)
+                    }
+                }
+            } header: {
+                Text("Epic")
+            }
+        }
+        .onAppear { processManager.checkEpicLogin() }
+        .onChange(of: steamAuth.isLoggedIn) { _, value in if value { connectingSteam = false } }
+        .onChange(of: processManager.epicLoggedIn) { _, value in if value { connectingEpic = false } }
+    }
+
+    private func openProfile() {
+        guard !steamAuth.steamID.isEmpty,
+              let url = URL(string: "https://steamcommunity.com/profiles/\(steamAuth.steamID)") else { return }
+        NSWorkspace.shared.open(url)
+    }
+}
+
+private struct AccountLabel: View {
+    let name: String
+    let detail: String
+    let avatarURL: URL?
+
+    var body: some View {
+        HStack(spacing: Space.m) {
+            AccountAvatar(url: avatarURL, name: name, size: 32)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).textStyle(.headline)
+                Text(detail).textStyle(.data, Theme.textTertiary)
+            }
+        }
+    }
+}
+
+private struct GeneralSettings: View {
+    @ObservedObject var updater: UpdateManager
+    @State private var chime = UserDefaults.standard.object(forKey: "achievementChimeEnabled") == nil
+        || UserDefaults.standard.bool(forKey: "achievementChimeEnabled")
+
+    var body: some View {
+        SettingsForm {
+            Section {
+                Toggle("Sound for new achievements", isOn: $chime)
+                    .onChange(of: chime) { _, value in
+                        UserDefaults.standard.set(value, forKey: "achievementChimeEnabled")
+                    }
+                Toggle("Check for updates on launch", isOn: $updater.autoCheck)
+            }
+        }
+        .toggleStyle(.switch)
+    }
+}
+
+private struct GraphicsSettings: View {
+    @State private var renderer: D3DMetalProvider?
+
+    var body: some View {
+        SettingsForm {
+            Section {
+                LabeledContent("DXVK") {
+                    StateValue(text: DXVKManager.isBundled ? "Bundled" : "Not found", on: DXVKManager.isBundled)
+                }
+                LabeledContent("D3DMetal") {
+                    if let renderer {
+                        StateValue(text: renderer.name, on: true)
+                    } else {
+                        Link("How to Add", destination: URL(string: "https://github.com/98przem/mist#compatibility")!)
+                    }
+                }
+            } header: {
+                Text("Renderers")
+            }
+        }
+        .onAppear { renderer = D3DMetalProvider.detect() }
+    }
+}
+
+private struct StateValue: View {
+    let text: String
+    let on: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            StatusDot(color: on ? Theme.positive : Theme.textQuaternary, size: 6)
+            Text(text).textStyle(.data, Theme.textSecondary)
+        }
+    }
+}
+
 private enum ResetKind: Identifiable {
     case libraryAndLogins, everything
 
@@ -23,101 +204,71 @@ private enum ResetKind: Identifiable {
     }
 }
 
-struct SettingsSection<Content: View>: View {
-    let title: String
-    @ViewBuilder var content: () -> Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SectionLabel(title: title)
-            Panel(content: content)
+enum DiskUsage {
+    static func size(of directory: URL) -> Int64 {
+        guard let walker = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
+        var sum: Int64 = 0
+        for case let file as URL in walker {
+            sum += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
         }
+        return sum
     }
 }
 
-struct SettingRow<Trailing: View>: View {
-    let title: String
-    var value: String? = nil
-    var monospacedValue = false
-    @ViewBuilder var trailing: () -> Trailing
-
-    var body: some View {
-        HStack(spacing: 14) {
-            Text(title)
-                .font(Theme.font(12.5))
-                .foregroundStyle(Theme.text)
-                .frame(minWidth: 110, alignment: .leading)
-            if let value {
-                Text(value)
-                    .font(monospacedValue ? Theme.mono(11.5) : Theme.font(12.5))
-                    .foregroundStyle(Theme.textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-            }
-            Spacer(minLength: 10)
-            trailing()
-        }
-        .frame(minHeight: 46)
-    }
-}
-
-extension SettingRow where Trailing == EmptyView {
-    init(title: String, value: String? = nil, monospacedValue: Bool = false) {
-        self.init(title: title, value: value, monospacedValue: monospacedValue) { EmptyView() }
-    }
-}
-
-struct SettingsPage: View {
-    @ObservedObject var steamAuth: SteamAuthManager
-    @ObservedObject var processManager: ProcessManager
-    @ObservedObject var updater: UpdateManager
+private struct StorageSettings: View {
     @ObservedObject var library: GameLibrary
-    let onRescan: () -> Void
-    let onOpenProfile: () -> Void
-
-    @State private var chime = UserDefaults.standard.object(forKey: "achievementChimeEnabled") == nil
-        || UserDefaults.standard.bool(forKey: "achievementChimeEnabled")
     @State private var engineBytes: Int64?
     @State private var pendingReset: ResetKind?
-    @State private var connectingSteam = false
-    @State private var connectingEpic = false
-    @State private var renderer: D3DMetalProvider?
 
     private var installedBytes: Int64 {
         library.games.filter(\.isInstalled).reduce(0) { $0 + $1.sizeBytes }
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            PageHeader(title: "Settings")
-                .padding(.horizontal, Theme.pagePadding)
-                .padding(.top, 20)
-                .padding(.bottom, 14)
-            Hairline()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 34) {
-                    accounts
-                    general
-                    graphics
-                    storage
-                    updates
-                    reset
+        SettingsForm {
+            Section {
+                LabeledContent("Games") { Text(Format.bytes(installedBytes)).textStyle(.data, Theme.textSecondary) }
+                LabeledContent("Engine") {
+                    if let engineBytes {
+                        Text(Format.bytes(engineBytes)).textStyle(.data, Theme.textSecondary)
+                    } else {
+                        Spinner()
+                    }
                 }
-                .padding(.horizontal, Theme.pagePadding)
-                .padding(.top, 26)
-                .padding(.bottom, 48)
-                .frame(maxWidth: 700, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                LabeledContent("DepotDownloader") {
+                    StateValue(text: DepotDownloaderManager.isInstalled ? "Ready" : "Installed with the first game",
+                               on: DepotDownloaderManager.isInstalled)
+                }
+            } header: {
+                Text("Usage")
+            }
+
+            Section {
+                PathRow(title: "Wine", url: library.wineDir)
+                PathRow(title: "Prefix", url: library.supportDir)
+                LabeledContent("Library") {
+                    Button("Rescan") { library.scan() }
+                }
+            } header: {
+                Text("Locations")
+            }
+
+            Section {
+                LabeledContent("Library and logins") {
+                    Button("Reset…", role: .destructive) { pendingReset = .libraryAndLogins }
+                }
+                LabeledContent("Everything") {
+                    Button("Reset…", role: .destructive) { pendingReset = .everything }
+                }
+            } header: {
+                Text("Reset")
             }
         }
         .task {
-            renderer = D3DMetalProvider.detect()
-            processManager.checkEpicLogin()
-            await measureEngine()
+            guard engineBytes == nil else { return }
+            let directory = library.wineDir
+            engineBytes = await Task.detached(priority: .utility) { DiskUsage.size(of: directory) }.value
         }
-        .onChange(of: steamAuth.isLoggedIn) { _, signedIn in if signedIn { connectingSteam = false } }
-        .onChange(of: processManager.epicLoggedIn) { _, signedIn in if signedIn { connectingEpic = false } }
         .alert(pendingReset?.title ?? "", isPresented: Binding(get: { pendingReset != nil }, set: { if !$0 { pendingReset = nil } }),
                presenting: pendingReset) { kind in
             Button("Reset and Quit", role: .destructive) {
@@ -132,252 +283,87 @@ struct SettingsPage: View {
             Text(kind.message)
         }
     }
+}
 
-    private var accounts: some View {
-        SettingsSection(title: "Accounts") {
-            steamAccount
-            Hairline()
-            epicAccount
-        }
-    }
+private struct PathRow: View {
+    let title: String
+    let url: URL
 
-    @ViewBuilder private var steamAccount: some View {
-        if steamAuth.isLoggedIn {
-            HStack(spacing: 12) {
-                AccountAvatar(url: steamAuth.avatarURL, name: steamAuth.accountName, size: 28)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(steamAuth.personaName.isEmpty ? steamAuth.accountName : steamAuth.personaName)
-                        .font(Theme.font(12.5, .medium))
-                        .foregroundStyle(Theme.text)
-                    Text("Steam")
-                        .font(Theme.font(11.5))
-                        .foregroundStyle(Theme.textTertiary)
-                }
-                Spacer(minLength: 10)
-                Button("Profile", action: onOpenProfile)
-                    .buttonStyle(.action(.quiet, compact: true))
-                Button("Sign Out") { steamAuth.logOut() }
-                    .buttonStyle(.action(.secondary, compact: true))
-            }
-            .frame(minHeight: 56)
-            if let error = library.lastError {
-                Text(error)
-                    .font(Theme.font(11.5))
-                    .foregroundStyle(Theme.negative)
-                    .padding(.bottom, 12)
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 0) {
-                SettingRow(title: "Steam", value: "Not connected") {
-                    Button(connectingSteam ? "Cancel" : "Connect") {
-                        connectingSteam.toggle()
-                        if !connectingSteam { steamAuth.stopPolling() }
-                    }
-                    .buttonStyle(.action(connectingSteam ? .quiet : .secondary, compact: true))
-                }
-                if let error = library.lastError {
-                    Text(error)
-                        .font(Theme.font(11.5))
-                        .foregroundStyle(Theme.negative)
-                        .padding(.bottom, 12)
-                }
-                if connectingSteam {
-                    SteamSignInPanel(auth: steamAuth)
-                        .padding(.bottom, 16)
-                        .padding(.top, 2)
+    var body: some View {
+        LabeledContent(title) {
+            HStack(spacing: Space.s) {
+                Text(url.path)
+                    .textStyle(.data, Theme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                GlyphButton(symbol: "arrow.up.forward.square", label: "Show in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
                 }
             }
         }
     }
+}
 
-    @ViewBuilder private var epicAccount: some View {
-        if processManager.epicLoggedIn {
-            HStack(spacing: 12) {
-                AccountAvatar(url: nil, name: processManager.epicUsername, size: 28)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(processManager.epicUsername)
-                        .font(Theme.font(12.5, .medium))
-                        .foregroundStyle(Theme.text)
-                    Text("Epic")
-                        .font(Theme.font(11.5))
-                        .foregroundStyle(Theme.textTertiary)
-                }
-                Spacer(minLength: 10)
-                Button("Sign Out") { processManager.epicLogOut() }
-                    .buttonStyle(.action(.secondary, compact: true))
-            }
-            .frame(minHeight: 56)
-        } else {
-            VStack(alignment: .leading, spacing: 0) {
-                SettingRow(title: "Epic", value: "Not connected") {
-                    Button(connectingEpic ? "Cancel" : "Connect") { connectingEpic.toggle() }
-                        .buttonStyle(.action(connectingEpic ? .quiet : .secondary, compact: true))
-                }
-                if connectingEpic {
-                    EpicSignInPanel(processManager: processManager)
-                        .padding(.bottom, 16)
-                        .padding(.top, 2)
-                }
-            }
-        }
-    }
+private struct UpdatesSettings: View {
+    @ObservedObject var updater: UpdateManager
 
-    private var general: some View {
-        SettingsSection(title: "General") {
-            Toggle(isOn: $chime) {
-                Text("Sound for new achievements")
-                    .font(Theme.font(12.5))
-                    .foregroundStyle(Theme.text)
-            }
-            .toggleStyle(SwitchStyle())
-            .frame(minHeight: 46)
-            .onChange(of: chime) { _, value in
-                UserDefaults.standard.set(value, forKey: "achievementChimeEnabled")
-            }
-            Hairline()
-            Toggle(isOn: $updater.autoCheck) {
-                Text("Check for updates on launch")
-                    .font(Theme.font(12.5))
-                    .foregroundStyle(Theme.text)
-            }
-            .toggleStyle(SwitchStyle())
-            .frame(minHeight: 46)
-        }
-    }
-
-    private var graphics: some View {
-        SettingsSection(title: "Graphics") {
-            SettingRow(title: "DXVK", value: DXVKManager.isBundled ? "Bundled" : "Not found") {
-                StatusDot(color: DXVKManager.isBundled ? Theme.positive : Theme.textTertiary)
-            }
-            Hairline()
-            SettingRow(title: "D3DMetal", value: renderer.map { "Using \($0.name)" } ?? "Not found") {
-                if renderer != nil {
-                    StatusDot(color: Theme.positive)
-                } else {
-                    TextLink(title: "How to add") {
-                        if let url = URL(string: "https://github.com/98przem/mist#compatibility") {
-                            NSWorkspace.shared.open(url)
-                        }
+    var body: some View {
+        SettingsForm {
+            Section {
+                LabeledContent {
+                    action
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Mist \(updater.currentVersion)").textStyle(.headline)
+                        Text(status).textStyle(.data, statusColor)
                     }
                 }
-            }
-        }
-    }
-
-    private var storage: some View {
-        SettingsSection(title: "Storage") {
-            SettingRow(title: "Games", value: Format.bytes(installedBytes))
-            Hairline()
-            SettingRow(title: "Engine", value: engineBytes.map(Format.bytes) ?? "Measuring")
-            Hairline()
-            SettingRow(title: "Wine", value: library.wineDir.path, monospacedValue: true) {
-                IconButton(symbol: "folder", label: "Show in Finder", size: 26) {
-                    NSWorkspace.shared.activateFileViewerSelecting([library.wineDir])
-                }
-            }
-            Hairline()
-            SettingRow(title: "Prefix", value: library.supportDir.path, monospacedValue: true) {
-                IconButton(symbol: "folder", label: "Show in Finder", size: 26) {
-                    NSWorkspace.shared.activateFileViewerSelecting([library.supportDir])
-                }
-            }
-            Hairline()
-            SettingRow(title: "DepotDownloader", value: DepotDownloaderManager.isInstalled ? "Ready" : "Installed with the first Steam game") {
-                StatusDot(color: DepotDownloaderManager.isInstalled ? Theme.positive : Theme.textTertiary)
-            }
-            Hairline()
-            SettingRow(title: "Library") {
-                Button("Rescan", action: onRescan)
-                    .buttonStyle(.action(.secondary, compact: true))
-            }
-        }
-    }
-
-    private var updates: some View {
-        SettingsSection(title: "Updates") {
-            SettingRow(title: "Mist \(updater.currentVersion)", value: updateStatus) {
-                updateAction
             }
             if case .available(let version, let notes, _) = updater.state, !notes.isEmpty {
-                Hairline()
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Version \(version)")
-                        .font(Theme.font(11.5, .medium))
-                        .foregroundStyle(Theme.textSecondary)
-                    ScrollView {
-                        Text(notes)
-                            .font(Theme.font(11.5))
-                            .foregroundStyle(Theme.textSecondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                    }
-                    .frame(maxHeight: 140)
+                Section {
+                    Text(notes)
+                        .textStyle(.callout, Theme.textSecondary)
+                        .textSelection(.enabled)
+                } header: {
+                    Text("What's new in \(version)")
                 }
-                .padding(.vertical, 12)
             }
         }
     }
 
-    private var updateStatus: String {
+    private var status: String {
         switch updater.state {
         case .idle: return "Not checked yet"
         case .checking: return "Checking"
         case .upToDate: return "Up to date"
         case .available(let version, _, _): return "Version \(version) available"
-        case .downloading(let fraction): return "Downloading \(Int(fraction * 100))%"
+        case .downloading(let fraction): return "Downloading \(Format.percent(fraction))"
         case .readyToRelaunch: return "Installing"
         case .failed(let message): return message
         }
     }
 
-    @ViewBuilder private var updateAction: some View {
+    private var statusColor: Color {
+        switch updater.state {
+        case .available: return Theme.signal
+        case .failed: return Theme.negative
+        default: return Theme.textTertiary
+        }
+    }
+
+    @ViewBuilder private var action: some View {
         switch updater.state {
         case .checking, .readyToRelaunch:
             Spinner()
         case .downloading(let fraction):
-            ProgressLine(value: fraction, height: 2).frame(width: 100)
+            ProgressBar(value: fraction, height: 3).frame(width: 120)
         case .available(let version, _, let zipURL):
             Button("Install and Relaunch") { updater.downloadAndInstall(version: version, zipURL: zipURL) }
-                .buttonStyle(.action(.primary, compact: true))
+                .buttonStyle(.borderedProminent)
         default:
             Button("Check Now") { Task { await updater.check(userInitiated: true) } }
-                .buttonStyle(.action(.secondary, compact: true))
         }
-    }
-
-    private var reset: some View {
-        SettingsSection(title: "Reset") {
-            SettingRow(title: "Library and logins") {
-                Button("Reset…") { pendingReset = .libraryAndLogins }
-                    .buttonStyle(.action(.danger, compact: true))
-            }
-            Hairline()
-            SettingRow(title: "Everything") {
-                Button("Reset…") { pendingReset = .everything }
-                    .buttonStyle(.action(.danger, compact: true))
-            }
-        }
-    }
-
-    private func measureEngine() async {
-        guard engineBytes == nil else { return }
-        let directory = library.wineDir
-        let total: Int64 = await Task.detached(priority: .utility) {
-            DiskUsage.size(of: directory)
-        }.value
-        engineBytes = total
-    }
-}
-
-enum DiskUsage {
-    static func size(of directory: URL) -> Int64 {
-        guard let walker = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
-        var sum: Int64 = 0
-        for case let file as URL in walker {
-            sum += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
-        }
-        return sum
     }
 }
 
@@ -389,24 +375,22 @@ struct SteamSignInPanel: View {
     @State private var guardCode = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if usePassword {
-                credentials
-            } else {
-                qr
-            }
+        VStack(alignment: .leading, spacing: Space.l) {
+            if usePassword { credentials } else { qr }
             if let error = auth.errorText {
-                HStack(spacing: 12) {
+                HStack(spacing: Space.m) {
                     Text(error)
-                        .font(Theme.font(11.5))
-                        .foregroundStyle(Theme.negative)
+                        .textStyle(.callout, Theme.negative)
                         .fixedSize(horizontal: false, vertical: true)
                     if !usePassword {
-                        TextLink(title: "Try again") { auth.startQRLogin() }
+                        Button("Try Again") { auth.startQRLogin() }
+                            .buttonStyle(.link)
                     }
                 }
             }
-            TextLink(title: usePassword ? "Use QR code instead" : "Sign in with password instead", action: switchMethod)
+            Button(usePassword ? "Use QR code instead" : "Sign in with password instead", action: switchMethod)
+                .buttonStyle(.link)
+                .font(.system(size: 12))
         }
         .onAppear {
             if !auth.isLoggedIn && !usePassword && auth.qrChallengeURL == nil && !auth.isPolling {
@@ -417,62 +401,65 @@ struct SteamSignInPanel: View {
     }
 
     private var qr: some View {
-        HStack(alignment: .top, spacing: 18) {
-            VStack(spacing: 6) {
+        HStack(alignment: .top, spacing: Space.xl) {
+            VStack(spacing: Space.s) {
                 ZStack {
                     if let payload = auth.qrChallengeURL {
                         Color.white
-                        QRCodeImage(payload: payload).padding(9)
+                        QRCodeImage(payload: payload).padding(10)
                     } else {
                         Theme.raised
                         Spinner()
                     }
                 }
-                .frame(width: 132, height: 132)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+                .frame(width: 140, height: 140)
+                .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                 QRCountdown(expiresAt: auth.qrExpiresAt)
-                    .frame(width: 132)
+                    .frame(width: 140)
             }
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Scan with the Steam app")
-                    .font(Theme.font(12.5, .medium))
-                    .foregroundStyle(Theme.text)
+            VStack(alignment: .leading, spacing: Space.s) {
+                Text("Scan with the Steam app").textStyle(.headline)
                 Text(auth.isPolling ? "Waiting for confirmation" : auth.qrStatusText)
-                    .font(Theme.font(11.5))
-                    .foregroundStyle(Theme.textSecondary)
+                    .textStyle(.callout, Theme.textSecondary)
             }
-            .padding(.top, 4)
+            .padding(.top, Space.xs)
         }
     }
 
     @ViewBuilder private var credentials: some View {
         if let kind = auth.guardCodeType {
-            VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: Space.s) {
                 Text(kind == 3 ? "Enter the code from the Steam app" : "Enter the code Steam sent by email")
-                    .font(Theme.font(12))
-                    .foregroundStyle(Theme.textSecondary)
-                HStack(spacing: 8) {
-                    InputField(placeholder: "Code", text: $guardCode, monospaced: true, onSubmit: submitCode)
+                    .textStyle(.callout, Theme.textSecondary)
+                HStack(spacing: Space.s) {
+                    TextField("Code", text: $guardCode)
+                        .textFieldStyle(.roundedBorder)
+                        .font(TextStyle.data.font)
                         .frame(width: 160)
+                        .onSubmit(submitCode)
                     Button("Confirm", action: submitCode)
-                        .buttonStyle(.action(.primary))
+                        .buttonStyle(.borderedProminent)
                         .disabled(guardCode.trimmingCharacters(in: .whitespaces).isEmpty || auth.isSubmittingCredentials)
                     if auth.isSubmittingCredentials { Spinner() }
                 }
             }
         } else {
-            VStack(alignment: .leading, spacing: 8) {
-                InputField(placeholder: "Steam username", text: $username)
-                InputField(placeholder: "Password", text: $password, secure: true, onSubmit: submitCredentials)
-                HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: Space.s) {
+                TextField("Steam username", text: $username)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                SecureField("Password", text: $password)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(submitCredentials)
+                HStack(spacing: Space.s) {
                     Button("Sign In", action: submitCredentials)
-                        .buttonStyle(.action(.primary))
+                        .buttonStyle(.borderedProminent)
                         .disabled(username.isEmpty || password.isEmpty || auth.isSubmittingCredentials)
                     if auth.isSubmittingCredentials { Spinner() }
                 }
-                .padding(.top, 4)
+                .padding(.top, Space.xs)
             }
-            .frame(maxWidth: 280)
+            .frame(maxWidth: 300)
         }
     }
 
@@ -505,7 +492,7 @@ struct QRCountdown: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.25)) { context in
             let fraction = remaining(at: context.date)
-            ProgressLine(value: fraction, height: 2, tint: fraction > 0.25 ? Theme.textSecondary : Theme.caution)
+            ProgressBar(value: fraction, height: 2, tint: fraction > 0.25 ? Theme.textSecondary : Theme.caution)
         }
     }
 
@@ -521,11 +508,11 @@ struct EpicSignInPanel: View {
     @State private var code = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: Space.m) {
             if processManager.epicLoginInProgress {
-                HStack(spacing: 8) {
+                HStack(spacing: Space.s) {
                     Spinner()
-                    Text("Signing in").font(Theme.font(12)).foregroundStyle(Theme.textSecondary)
+                    Text("Signing in").textStyle(.callout, Theme.textSecondary)
                 }
             } else if !started {
                 Button {
@@ -534,31 +521,33 @@ struct EpicSignInPanel: View {
                 } label: {
                     Label("Open Epic Sign In", systemImage: "arrow.up.right")
                 }
-                .buttonStyle(.action(.secondary))
             } else {
                 Text("Sign in on the page that opened, then copy everything it shows and paste it here.")
-                    .font(Theme.font(12))
-                    .foregroundStyle(Theme.textSecondary)
+                    .textStyle(.callout, Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 8) {
-                    InputField(placeholder: "Paste here", text: $code, monospaced: true, onSubmit: submit)
+                HStack(spacing: Space.s) {
+                    TextField("Paste here", text: $code)
+                        .textFieldStyle(.roundedBorder)
+                        .font(TextStyle.data.font)
+                        .onSubmit(submit)
                     Button("Sign In", action: submit)
-                        .buttonStyle(.action(.primary))
+                        .buttonStyle(.borderedProminent)
                         .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                .frame(maxWidth: 460)
-                HStack(spacing: 16) {
-                    TextLink(title: "Open page again") { processManager.epicOpenLoginPage() }
-                    TextLink(title: "Start over") {
+                HStack(spacing: Space.l) {
+                    Button("Open page again") { processManager.epicOpenLoginPage() }
+                        .buttonStyle(.link)
+                    Button("Start over") {
                         started = false
                         code = ""
                     }
+                    .buttonStyle(.link)
                 }
+                .font(.system(size: 12))
             }
             if !processManager.epicLoginError.isEmpty {
                 Text(processManager.epicLoginError)
-                    .font(Theme.font(11.5))
-                    .foregroundStyle(Theme.negative)
+                    .textStyle(.callout, Theme.negative)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
