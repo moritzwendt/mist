@@ -22,14 +22,11 @@ final class MistStore: ObservableObject {
     }
 }
 
-enum SettingsTab: String {
-    case accounts, general, graphics, storage, updates
-}
-
 private struct RescanKey: FocusedValueKey { typealias Value = () -> Void }
 private struct UpdatesKey: FocusedValueKey { typealias Value = () -> Void }
 private struct PaletteKey: FocusedValueKey { typealias Value = () -> Void }
 private struct AddAppKey: FocusedValueKey { typealias Value = () -> Void }
+private struct SettingsKey: FocusedValueKey { typealias Value = () -> Void }
 
 extension FocusedValues {
     var mistRescan: (() -> Void)? {
@@ -47,5 +44,9 @@ extension FocusedValues {
     var mistAddApp: (() -> Void)? {
         get { self[AddAppKey.self] }
         set { self[AddAppKey.self] = newValue }
+    }
+    var mistSettings: (() -> Void)? {
+        get { self[SettingsKey.self] }
+        set { self[SettingsKey.self] = newValue }
     }
 }

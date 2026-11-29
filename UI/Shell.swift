@@ -7,25 +7,13 @@ enum LibraryScope: String, CaseIterable, Hashable {
 
     var title: String {
         switch self {
-        case .all: return "All Games"
+        case .all: return "Library"
         case .installed: return "Installed"
         case .steam: return "Steam"
         case .epic: return "Epic"
         case .custom: return "My Apps"
         }
     }
-
-    var symbol: String {
-        switch self {
-        case .all: return "square.grid.2x2"
-        case .installed: return "internaldrive"
-        case .steam: return "s.circle"
-        case .epic: return "e.circle"
-        case .custom: return "folder"
-        }
-    }
-
-    var isSource: Bool { self == .steam || self == .epic || self == .custom }
 
     func contains(_ game: Game) -> Bool {
         switch self {
@@ -45,7 +33,7 @@ enum LibraryFacet: String, CaseIterable, Hashable {
         switch self {
         case .all: return "All"
         case .installed: return "Installed"
-        case .available: return "Not Installed"
+        case .available: return "Not installed"
         case .shared: return "Shared"
         }
     }
@@ -58,10 +46,6 @@ enum LibraryFacet: String, CaseIterable, Hashable {
         case .shared: return game.isFamilyShared
         }
     }
-}
-
-enum LibraryLayout: String {
-    case grid, list
 }
 
 enum LibraryOrder {
@@ -77,6 +61,16 @@ enum Destination: Hashable {
     case library(LibraryScope)
     case store
     case freeGames
+    case settings
+
+    var title: String {
+        switch self {
+        case .library(let scope): return scope.title
+        case .store: return "Store"
+        case .freeGames: return "Free Games"
+        case .settings: return "Settings"
+        }
+    }
 }
 
 enum DetailTab: String, CaseIterable, Hashable {
@@ -86,7 +80,7 @@ enum DetailTab: String, CaseIterable, Hashable {
         switch self {
         case .overview: return "Overview"
         case .achievements: return "Achievements"
-        case .cloud: return "Cloud Saves"
+        case .cloud: return "Cloud saves"
         case .workshop: return "Workshop"
         case .options: return "Options"
         }
@@ -108,6 +102,12 @@ struct ExecutablePick: Identifiable {
 struct WebPage: Identifiable {
     let url: URL
     var id: String { url.absoluteString }
+}
+
+struct DownloadSummary: Equatable {
+    var title: String
+    var progress: Double?
+    var count: Int
 }
 
 struct GameCommands {
@@ -144,7 +144,7 @@ struct GameCommands {
     }
 
     func playTitle(for game: Game) -> String {
-        game.antiCheat != .none ? "Play Offline" : "Play"
+        game.antiCheat != .none ? "Play offline" : "Play"
     }
 }
 
@@ -156,7 +156,7 @@ struct GameMenuItems: View {
 
     var body: some View {
         if includeOpen {
-            Button("Open") { commands.open(game, .overview) }
+            Button("Details") { commands.open(game, .overview) }
             Divider()
         }
         if game.isInstalled {
@@ -168,7 +168,7 @@ struct GameMenuItems: View {
             }
             if includePrimary || !commands.alternates(for: game).isEmpty { Divider() }
             Button("Show in Finder") { commands.reveal(game) }
-            Button("Launch Options") { commands.open(game, .options) }
+            Button("Launch options") { commands.open(game, .options) }
             if game.source == .steam {
                 Button("Workshop") { commands.open(game, .workshop) }
             }
@@ -193,22 +193,20 @@ struct Shell: View {
     @ObservedObject private var downloads: SteamDownloadManager
     @ObservedObject private var gamepad: GamepadNavigator
     @ObservedObject private var updater: UpdateManager
-    @Environment(\.openSettings) private var openSettingsWindow
-    @AppStorage("settingsTab") private var settingsTab = SettingsTab.accounts.rawValue
-    @AppStorage("libraryLayout") private var layout: LibraryLayout = .grid
 
-    @State private var selection: Destination? = .library(.all)
+    @State private var destination: Destination = .library(.all)
     @State private var path: [GameRoute] = []
     @State private var showSession = false
     @State private var query = ""
+    @State private var storeQuery = ""
     @State private var facet: LibraryFacet = .all
+    @State private var featuredKey: String?
     @State private var pendingRemoval: Game?
     @State private var pendingPick: ExecutablePick?
     @State private var paletteOpen = false
     @State private var webPage: WebPage?
     @State private var finishedGame: Game?
     @State private var focusIndex = 0
-    @State private var columns = 1
     @State private var renderer: D3DMetalProvider?
     @State private var onboardingDismissed = UserDefaults.standard.bool(forKey: "onboardingAccountsDismissed")
 
@@ -225,23 +223,24 @@ struct Shell: View {
 
     var body: some View {
         content
-            .frame(minWidth: 980, minHeight: 640)
-            .background(Theme.canvas)
+            .frame(minWidth: 1000, minHeight: 680)
+            .background(Theme.black)
+            .ignoresSafeArea()
             .preferredColorScheme(.dark)
-            .tint(Theme.signal)
+            .tint(Theme.bone)
             .overlay { palette }
             .modifier(ShellLifecycle(
                 setupComplete: setup.isComplete,
                 steamLoggedIn: steamAuth.isLoggedIn,
                 epicLoggedIn: processManager.epicLoggedIn,
-                scopes: visibleScopes,
+                destinations: navDestinations,
                 onBoot: boot,
                 onSetupComplete: { library.scan() },
                 onSteamChange: {
                     refreshOwnedSteamGames()
-                    normalizeSelection()
+                    normalizeDestination()
                 },
-                onAccountsChange: normalizeSelection
+                onAccountsChange: normalizeDestination
             ))
             .modifier(ShellPresentations(
                 pendingRemoval: $pendingRemoval,
@@ -251,8 +250,9 @@ struct Shell: View {
                 onSavePick: savePick
             ))
             .focusedSceneValue(\.mistRescan, { library.scan() })
+            .focusedSceneValue(\.mistSettings, { navigate(.settings) })
             .focusedSceneValue(\.mistUpdates, {
-                openSettings(tab: .updates)
+                navigate(.settings)
                 Task { await updater.check(userInitiated: true) }
             })
             .focusedSceneValue(\.mistPalette, { withAnimation(.easeOut(duration: 0.16)) { paletteOpen = true } })
@@ -266,88 +266,84 @@ struct Shell: View {
                 UserDefaults.standard.set(true, forKey: "onboardingAccountsDismissed")
             }
         } else {
-            split
+            main
         }
     }
 
-    private var split: some View {
-        NavigationSplitView {
-            SidebarView(
-                selection: $selection,
-                scopes: visibleScopes,
-                counts: scopeCounts,
-                showStore: steamAuth.isLoggedIn,
-                showFreeGames: processManager.epicLoggedIn,
+    private var main: some View {
+        ZStack(alignment: .top) {
+            page
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if showSession {
+                SessionView(processManager: processManager, rendererLabel: rendererLabel) {
+                    withAnimation(.easeOut(duration: 0.2)) { showSession = false }
+                }
+                .transition(.opacity)
+            }
+            TopBar(
+                destinations: navDestinations,
+                selected: path.isEmpty ? destination : nil,
+                canGoBack: !path.isEmpty || showSession,
+                query: searchBinding,
+                searchPrompt: destination == .store ? "Search Steam" : "Search library",
+                showsSearch: showsSearch,
+                downloads: downloads,
+                processManager: processManager,
                 accountName: accountName,
                 avatarURL: steamAuth.isLoggedIn ? steamAuth.avatarURL : nil,
-                onOpenSettings: { openSettings(tab: .accounts) }
+                accountSelected: destination == .settings && path.isEmpty,
+                onSelect: navigate,
+                onBack: goBack,
+                onAccount: { navigate(.settings) }
             )
-            .navigationSplitViewColumnWidth(min: 210, ideal: 232, max: 280)
-        } detail: {
-            ZStack {
-                NavigationStack(path: $path) {
-                    root
-                        .navigationDestination(for: GameRoute.self) { route in
-                            detail(for: route)
-                        }
-                }
-                if showSession {
-                    SessionView(processManager: processManager, rendererLabel: rendererLabel,
-                                onMinimize: { withAnimation(.easeOut(duration: 0.2)) { showSession = false } })
-                        .transition(.opacity)
-                }
-            }
-            .overlay(alignment: .bottom) {
-                ActivityCapsule(
-                    downloads: downloads,
-                    processManager: processManager,
-                    finishedGame: finishedGame,
-                    sessionVisible: showSession,
-                    onOpenSession: { withAnimation(.easeOut(duration: 0.2)) { showSession = true } },
-                    onPlayFinished: {
-                        if let game = finishedGame { commands.play(liveGame(game)) }
-                        finishedGame = nil
-                    },
-                    onDismissFinished: { finishedGame = nil }
-                )
-            }
-            .background(Theme.canvas)
         }
-        .onChange(of: selection) { _, _ in
-            path = []
-            query = ""
-            facet = .all
-            focusIndex = 0
-            showSession = false
+        .overlay(alignment: .bottom) {
+            ActivityCapsule(
+                processManager: processManager,
+                finishedGame: finishedGame,
+                sessionVisible: showSession,
+                onOpenSession: { withAnimation(.easeOut(duration: 0.2)) { showSession = true } },
+                onPlayFinished: {
+                    if let game = finishedGame { commands.play(liveGame(game)) }
+                    finishedGame = nil
+                },
+                onDismissFinished: { finishedGame = nil }
+            )
         }
     }
 
-    @ViewBuilder private var root: some View {
-        switch selection ?? .library(.all) {
-        case .library(let scope):
-            LibraryPage(
-                scope: scope,
-                games: visibleGames,
-                scopeTotal: scopeGames.count,
-                facet: $facet,
-                facets: facets,
-                query: $query,
-                layout: $layout,
-                needsSignIn: scopeNeedsSignIn,
-                downloadStates: downloadStates,
-                focusedID: focusedGameID,
-                commands: commands,
-                onColumnsChange: { columns = $0 },
-                onOpenSettings: { openSettings(tab: .accounts) },
-                onAddApp: { presentExecutablePicker(relocatingID: nil) }
-            )
-            .id(scope)
-        case .store:
-            StorePage(ownedAppIDs: Set(library.games.filter { $0.source == .steam }.map(\.id))) { url in
-                webPage = WebPage(url: url)
+    @ViewBuilder private var page: some View {
+        if let route = path.last {
+            detail(for: route)
+                .id(route)
+                .transition(.opacity)
+        } else {
+            switch destination {
+            case .library(let scope):
+                LibraryPage(
+                    scope: scope,
+                    games: scopeGames(scope),
+                    query: query,
+                    facet: $facet,
+                    featuredKey: $featuredKey,
+                    needsSignIn: needsSignIn(scope),
+                    downloadStates: downloadStates,
+                    focusedID: focusedGameID,
+                    commands: commands,
+                    onOpenSettings: { navigate(.settings) },
+                    onAddApp: { presentExecutablePicker(relocatingID: nil) }
+                )
+                .id(scope)
+            case .store:
+                StorePage(query: storeQuery, ownedAppIDs: Set(library.games.filter { $0.source == .steam }.map(\.id))) { url in
+                    webPage = WebPage(url: url)
+                }
+            case .freeGames:
+                FreeGamesPage { url in webPage = WebPage(url: url) }
+            case .settings:
+                SettingsPage(steamAuth: steamAuth, processManager: processManager, updater: updater, library: library,
+                             onOpenProfile: openSteamProfile)
             }
-        case .freeGames:
-            FreeGamesPage { url in webPage = WebPage(url: url) }
         }
     }
 
@@ -362,13 +358,13 @@ struct Shell: View {
                 rendererLabel: rendererLabel(game),
                 commands: commands,
                 onInstallWorkshop: { pubfileID in installWorkshopItem(pubfileID, for: game) },
-                onOpenSettings: { openSettings(tab: .accounts) }
+                onOpenSettings: { navigate(.settings) }
             )
-            .id(route)
         } else {
-            EmptyState(title: "This game is no longer in your library")
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Theme.canvas)
+            EmptyMessage(title: "This game is gone", message: "It's no longer in your library.")
+                .padding(.horizontal, Space.page)
+                .padding(.top, 120)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
 
@@ -386,6 +382,18 @@ struct Shell: View {
         }
     }
 
+    private var searchBinding: Binding<String> {
+        destination == .store ? $storeQuery : $query
+    }
+
+    private var showsSearch: Bool {
+        guard path.isEmpty, !showSession else { return false }
+        switch destination {
+        case .library, .store: return true
+        case .freeGames, .settings: return false
+        }
+    }
+
     private var needsOnboarding: Bool {
         setup.isWorking || !setup.isComplete
             || (!onboardingDismissed && !steamAuth.isLoggedIn && !processManager.epicLoggedIn)
@@ -398,48 +406,22 @@ struct Shell: View {
         return processManager.epicLoggedIn ? processManager.epicUsername : nil
     }
 
-    private var visibleScopes: [LibraryScope] {
-        var scopes: [LibraryScope] = [.all, .installed]
-        if steamAuth.isLoggedIn { scopes.append(.steam) }
-        if processManager.epicLoggedIn { scopes.append(.epic) }
-        if library.games.contains(where: { $0.source == .custom }) { scopes.append(.custom) }
-        return scopes
+    private var navDestinations: [Destination] {
+        var list: [Destination] = [.library(.all), .library(.installed)]
+        if steamAuth.isLoggedIn { list.append(.library(.steam)) }
+        if processManager.epicLoggedIn { list.append(.library(.epic)) }
+        if library.games.contains(where: { $0.source == .custom }) { list.append(.library(.custom)) }
+        if steamAuth.isLoggedIn { list.append(.store) }
+        if processManager.epicLoggedIn { list.append(.freeGames) }
+        return list
     }
 
-    private var scopeCounts: [LibraryScope: Int] {
-        var counts: [LibraryScope: Int] = [:]
-        for scope in LibraryScope.allCases { counts[scope] = library.games.filter(scope.contains).count }
-        return counts
+    private func scopeGames(_ scope: LibraryScope) -> [Game] {
+        LibraryOrder.sorted(library.games.filter(scope.contains))
     }
 
-    private var activeScope: LibraryScope {
-        if case .library(let scope) = selection { return scope }
-        return .all
-    }
-
-    private var scopeGames: [Game] { library.games.filter(activeScope.contains) }
-
-    private var facets: [LibraryFacet] {
-        let hasShared = scopeGames.contains(where: \.isFamilyShared)
-        return LibraryFacet.allCases.filter { item in
-            switch item {
-            case .all: return true
-            case .installed, .available: return activeScope != .installed
-            case .shared: return hasShared
-            }
-        }
-    }
-
-    private var visibleGames: [Game] {
-        let needle = query.trimmingCharacters(in: .whitespaces)
-        let active = facets.contains(facet) ? facet : .all
-        return LibraryOrder.sorted(scopeGames.filter { game in
-            active.contains(game) && (needle.isEmpty || game.name.localizedCaseInsensitiveContains(needle))
-        })
-    }
-
-    private var scopeNeedsSignIn: Bool {
-        switch activeScope {
+    private func needsSignIn(_ scope: LibraryScope) -> Bool {
+        switch scope {
         case .steam: return !steamAuth.isLoggedIn
         case .epic: return !processManager.epicLoggedIn
         case .custom: return false
@@ -447,8 +429,16 @@ struct Shell: View {
         }
     }
 
+    private var visibleLibraryGames: [Game] {
+        guard case .library(let scope) = destination else { return [] }
+        let needle = query.trimmingCharacters(in: .whitespaces)
+        return scopeGames(scope).filter { game in
+            facet.contains(game) && (needle.isEmpty || game.name.localizedCaseInsensitiveContains(needle))
+        }
+    }
+
     private var focusedGameID: String? {
-        let games = visibleGames
+        let games = visibleLibraryGames
         guard gamepad.isConnected, path.isEmpty, games.indices.contains(focusIndex) else { return nil }
         return games[focusIndex].id
     }
@@ -460,7 +450,7 @@ struct Shell: View {
 
     private func rendererLabel(_ game: Game) -> String {
         if game.source == .epic { return "Epic runtime" }
-        if let renderer { return "D3DMetal · \(renderer.name)" }
+        if let renderer { return "D3DMetal via \(renderer.name)" }
         if DXVKManager.isBundled { return "DXVK" }
         return "Basic renderer"
     }
@@ -470,14 +460,16 @@ struct Shell: View {
             open: { game, tab in
                 showSession = false
                 let route = GameRoute(key: game.routeKey, tab: tab)
-                if let last = path.last, last.key == route.key {
-                    path[path.count - 1] = route
-                } else {
-                    path.append(route)
+                withAnimation(.easeOut(duration: 0.2)) {
+                    if let last = path.last, last.key == route.key {
+                        path[path.count - 1] = route
+                    } else {
+                        path.append(route)
+                    }
                 }
             },
             launch: { game, mode in
-                withAnimation(.easeOut(duration: 0.2)) { showSession = true }
+                withAnimation(.easeOut(duration: 0.25)) { showSession = true }
                 processManager.launchGame(game, mode: mode)
             },
             install: install,
@@ -498,21 +490,33 @@ struct Shell: View {
         library.games.first(where: { $0 == game }) ?? game
     }
 
-    private func openSettings(tab: SettingsTab) {
-        settingsTab = tab.rawValue
-        openSettingsWindow()
+    private func navigate(_ target: Destination) {
+        withAnimation(.easeOut(duration: 0.2)) {
+            showSession = false
+            path = []
+            if target != destination {
+                query = ""
+                facet = .all
+                featuredKey = nil
+                focusIndex = 0
+            }
+            destination = target
+        }
     }
 
-    private func normalizeSelection() {
-        switch selection {
-        case .library(let scope):
-            if !visibleScopes.contains(scope) { selection = .library(.all) }
-        case .store:
-            if !steamAuth.isLoggedIn { selection = .library(.all) }
-        case .freeGames:
-            if !processManager.epicLoggedIn { selection = .library(.all) }
-        case nil:
-            selection = .library(.all)
+    private func goBack() {
+        withAnimation(.easeOut(duration: 0.2)) {
+            if showSession {
+                showSession = false
+            } else if !path.isEmpty {
+                path.removeLast()
+            }
+        }
+    }
+
+    private func normalizeDestination() {
+        if destination != .settings && !navDestinations.contains(destination) {
+            destination = .library(.all)
         }
     }
 
@@ -581,6 +585,12 @@ struct Shell: View {
         }
     }
 
+    private func openSteamProfile() {
+        guard !steamAuth.steamID.isEmpty,
+              let url = URL(string: "https://steamcommunity.com/profiles/\(steamAuth.steamID)") else { return }
+        webPage = WebPage(url: url)
+    }
+
     private func refreshOwnedSteamGames() {
         guard steamAuth.isLoggedIn else { return }
         Task {
@@ -626,28 +636,197 @@ struct Shell: View {
 
     private func configureGamepad() {
         gamepad.onMove = { dx, dy in
-            let games = visibleGames
+            let games = visibleLibraryGames
             guard !games.isEmpty, path.isEmpty else { return }
-            let step = dx != 0 ? dx : dy * max(1, layout == .list ? 1 : columns)
+            let step = dx != 0 ? dx : dy
             focusIndex = max(0, min(games.count - 1, focusIndex + step))
+            featuredKey = games[focusIndex].routeKey
         }
         gamepad.onActivate = {
-            let games = visibleGames
+            let games = visibleLibraryGames
             guard path.isEmpty, games.indices.contains(focusIndex) else { return }
             commands.open(games[focusIndex], .overview)
         }
-        gamepad.onBack = {
-            if showSession {
-                showSession = false
-            } else if !path.isEmpty {
-                path.removeLast()
+        gamepad.onBack = goBack
+        gamepad.onCycleSection = { delta in
+            let list = navDestinations
+            let current = list.firstIndex(of: destination) ?? 0
+            navigate(list[(current + delta + list.count) % list.count])
+        }
+    }
+}
+
+struct TopBar: View {
+    let destinations: [Destination]
+    let selected: Destination?
+    let canGoBack: Bool
+    @Binding var query: String
+    let searchPrompt: String
+    let showsSearch: Bool
+    @ObservedObject var downloads: SteamDownloadManager
+    @ObservedObject var processManager: ProcessManager
+    let accountName: String?
+    let avatarURL: URL?
+    let accountSelected: Bool
+    let onSelect: (Destination) -> Void
+    let onBack: () -> Void
+    let onAccount: () -> Void
+
+    @State private var showQueue = false
+
+    private var summary: DownloadSummary? {
+        let count = downloads.queue.count + (processManager.epicInstalling ? 1 : 0)
+        guard count > 0 else { return nil }
+        if let active = downloads.queue.first(where: { $0.state == .downloading }) {
+            return DownloadSummary(title: active.name, progress: active.progress, count: count)
+        }
+        if processManager.epicInstalling { return DownloadSummary(title: "Epic install", progress: nil, count: count) }
+        return DownloadSummary(title: downloads.queue.first?.name ?? "Downloads", progress: downloads.queue.first?.progress, count: count)
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Color.clear.frame(width: 70, height: 1)
+            if canGoBack {
+                chip {
+                    Button(action: onBack) {
+                        Label("Back", systemImage: "chevron.left")
+                            .labelStyle(BackLabelStyle())
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut(.cancelAction)
+                }
+            }
+            GlassGroup(spacing: 4) {
+                HStack(spacing: 2) {
+                    ForEach(destinations, id: \.self) { item in
+                        NavItem(title: item.title, selected: item == selected) { onSelect(item) }
+                    }
+                }
+                .padding(2)
+                .glassSurface(in: RoundedRectangle(cornerRadius: Radius.floating, style: .continuous))
+            }
+            Spacer(minLength: 12)
+            if showsSearch {
+                SearchChip(query: $query, prompt: searchPrompt)
+            }
+            if let summary {
+                chip {
+                    Button { showQueue.toggle() } label: {
+                        HStack(spacing: 8) {
+                            ProgressRing(value: summary.progress)
+                            Text(summary.progress.map { "\(summary.title)  \(Format.percent($0))" } ?? summary.title)
+                                .font(Typo.font(12, .medium))
+                                .foregroundStyle(Theme.bone)
+                                .lineLimit(1)
+                            if summary.count > 1 {
+                                Text("+\(summary.count - 1)").textStyle(.meta, Theme.ash)
+                            }
+                        }
+                        .frame(maxWidth: 240)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $showQueue, arrowEdge: .bottom) {
+                        DownloadsPanel(downloads: downloads, processManager: processManager)
+                    }
+                }
+            }
+            chip(highlighted: accountSelected) {
+                Button(action: onAccount) {
+                    HStack(spacing: 8) {
+                        if let accountName {
+                            AccountAvatar(url: avatarURL, name: accountName, size: 18)
+                            Text(accountName)
+                                .font(Typo.font(12, .medium))
+                                .lineLimit(1)
+                        } else {
+                            Text("Sign in").font(Typo.font(12, .medium))
+                        }
+                    }
+                    .foregroundStyle(accountSelected ? Theme.black : Theme.bone)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Settings")
             }
         }
-        gamepad.onCycleSection = { delta in
-            let scopes = visibleScopes
-            let current = scopes.firstIndex(of: activeScope) ?? 0
-            selection = .library(scopes[(current + delta + scopes.count) % scopes.count])
+        .padding(.leading, 8)
+        .padding(.trailing, 12)
+        .frame(height: 32)
+        .frame(maxWidth: .infinity)
+        .background(WindowDragArea())
+    }
+
+    private func chip<Content: View>(highlighted: Bool = false, @ViewBuilder content: () -> Content) -> some View {
+        content()
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(highlighted ? Theme.bone : .clear, in: RoundedRectangle(cornerRadius: Radius.floating, style: .continuous))
+            .glassSurface(in: RoundedRectangle(cornerRadius: Radius.floating, style: .continuous), interactive: true)
+    }
+}
+
+private struct BackLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 5) {
+            configuration.icon.font(.system(size: 10, weight: .bold))
+            configuration.title.font(Typo.font(12, .medium))
         }
+        .foregroundStyle(Theme.bone)
+    }
+}
+
+private struct NavItem: View {
+    let title: String
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(Typo.font(12.5, .medium))
+                .tracking(-0.1)
+                .foregroundStyle(selected ? Theme.black : (hovering ? Theme.bone : Theme.ash))
+                .padding(.horizontal, 11)
+                .frame(height: 22)
+                .background(RoundedRectangle(cornerRadius: Radius.control + 1, style: .continuous).fill(selected ? Theme.bone : .clear))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
+private struct SearchChip: View {
+    @Binding var query: String
+    let prompt: String
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.ash)
+            TextField("", text: $query, prompt: Text(prompt).foregroundColor(Theme.ash))
+                .textFieldStyle(.plain)
+                .font(Typo.font(12, .medium))
+                .foregroundStyle(Theme.bone)
+                .focused($focused)
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(Theme.ash)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(width: focused || !query.isEmpty ? 240 : 170, height: 26)
+        .glassSurface(in: RoundedRectangle(cornerRadius: Radius.floating, style: .continuous), interactive: true)
+        .animation(.easeOut(duration: 0.15), value: focused)
     }
 }
 
@@ -655,7 +834,7 @@ private struct ShellLifecycle: ViewModifier {
     let setupComplete: Bool
     let steamLoggedIn: Bool
     let epicLoggedIn: Bool
-    let scopes: [LibraryScope]
+    let destinations: [Destination]
     let onBoot: () -> Void
     let onSetupComplete: () -> Void
     let onSteamChange: () -> Void
@@ -667,7 +846,7 @@ private struct ShellLifecycle: ViewModifier {
             .onChange(of: setupComplete) { _, complete in if complete { onSetupComplete() } }
             .onChange(of: steamLoggedIn) { _, _ in onSteamChange() }
             .onChange(of: epicLoggedIn) { _, _ in onAccountsChange() }
-            .onChange(of: scopes) { _, _ in onAccountsChange() }
+            .onChange(of: destinations) { _, _ in onAccountsChange() }
     }
 }
 

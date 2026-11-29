@@ -3,429 +3,376 @@ import SwiftUI
 struct LibraryPage: View {
     let scope: LibraryScope
     let games: [Game]
-    let scopeTotal: Int
+    let query: String
     @Binding var facet: LibraryFacet
-    let facets: [LibraryFacet]
-    @Binding var query: String
-    @Binding var layout: LibraryLayout
+    @Binding var featuredKey: String?
     let needsSignIn: Bool
     let downloadStates: [String: DownloadQueueItem]
     let focusedID: String?
     let commands: GameCommands
-    let onColumnsChange: (Int) -> Void
     let onOpenSettings: () -> Void
     let onAddApp: () -> Void
 
-    @State private var width: CGFloat = 0
+    private var needle: String { query.trimmingCharacters(in: .whitespaces) }
 
-    private static let tileMinimum: CGFloat = 152
-    private static let tileGap: CGFloat = 24
+    private var facets: [LibraryFacet] {
+        let hasShared = games.contains(where: \.isFamilyShared)
+        return LibraryFacet.allCases.filter { item in
+            switch item {
+            case .all: return true
+            case .installed, .available: return scope != .installed
+            case .shared: return hasShared
+            }
+        }
+    }
+
+    private var activeFacet: LibraryFacet { facets.contains(facet) ? facet : .all }
+
+    private var filtered: [Game] {
+        games.filter { game in
+            activeFacet.contains(game) && (needle.isEmpty || game.name.localizedCaseInsensitiveContains(needle))
+        }
+    }
+
+    private var featured: Game? {
+        if let featuredKey, let match = games.first(where: { $0.routeKey == featuredKey }) { return match }
+        let installed = games.filter(\.isInstalled)
+        return installed.max { ($0.lastPlayed ?? .distantPast) < ($1.lastPlayed ?? .distantPast) } ?? installed.first ?? games.first
+    }
 
     var body: some View {
-        Group {
-            if layout == .list && !games.isEmpty {
-                tableLayout
-            } else {
-                gridLayout
-            }
-        }
-        .background(Theme.canvas)
-        .navigationTitle(scope.title)
-        .searchable(text: $query, placement: .toolbar, prompt: "Search library")
-        .toolbar { toolbar }
-    }
-
-    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
-        ToolbarItem(placement: .principal) {
-            if facets.count > 1 && scopeTotal > 0 {
-                Picker("Filter", selection: $facet) {
-                    ForEach(facets, id: \.self) { item in
-                        Text(item.title).tag(item)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-            }
-        }
-        ToolbarItem(placement: .primaryAction) {
-            Picker("View", selection: $layout) {
-                Label("Grid", systemImage: "square.grid.2x2").labelStyle(.iconOnly).tag(LibraryLayout.grid)
-                Label("List", systemImage: "list.bullet").labelStyle(.iconOnly).tag(LibraryLayout.list)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .help("Change view")
-        }
-        ToolbarItem(placement: .primaryAction) {
-            Button(action: onAddApp) {
-                Label("Add App", systemImage: "plus")
-            }
-            .help("Add App")
-        }
-    }
-
-    private var installed: [Game] { games.filter(\.isInstalled) }
-    private var notInstalled: [Game] { games.filter { !$0.isInstalled } }
-
-    private var gridLayout: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: Space.section) {
-                    PageTitle(eyebrow: "Library", title: scope.title, count: scopeTotal)
+                VStack(alignment: .leading, spacing: 0) {
                     if games.isEmpty {
-                        emptyState.padding(.top, Space.huge)
+                        empty
+                            .padding(.horizontal, Space.page)
+                            .padding(.top, 120)
+                    } else if !needle.isEmpty {
+                        results
+                            .padding(.horizontal, Space.page)
+                            .padding(.top, 96)
                     } else {
-                        if !installed.isEmpty { section("Installed", installed) }
-                        if !notInstalled.isEmpty { section("Not installed", notInstalled) }
+                        if let featured {
+                            Stage(art: featured.heroCandidates, fallbackGame: featured, eyebrow: eyebrow(for: featured),
+                                  title: featured.name, meta: meta(for: featured), height: 580) {
+                                GameStageActions(game: featured, download: downloadStates[featured.id], commands: commands) {
+                                    commands.open(featured, .overview)
+                                }
+                            }
+                            .id("stage")
+                        }
+                        index
+                            .padding(.horizontal, Space.page)
+                            .padding(.top, 12)
                     }
                 }
-                .padding(.horizontal, Space.page)
-                .padding(.top, Space.xl)
-                .padding(.bottom, Space.capsuleClearance)
-                .readWidth(into: $width)
+                .padding(.bottom, Space.bottomClearance)
             }
-            .onChange(of: width) { _, value in
-                let content = value - Space.page * 2
-                onColumnsChange(max(1, Int((content + Self.tileGap) / (Self.tileMinimum + Self.tileGap))))
+            .onChange(of: featuredKey) { _, _ in
+                withAnimation(.easeInOut(duration: 0.45)) { proxy.scrollTo("stage", anchor: .top) }
             }
             .onChange(of: focusedID) { _, id in
                 guard let id else { return }
                 withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) }
             }
         }
+        .background(Theme.black)
     }
 
-    private func section(_ title: String, _ items: [Game]) -> some View {
-        VStack(alignment: .leading, spacing: Space.l) {
-            SectionRule(title: title, count: items.count)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: Self.tileMinimum, maximum: 196), spacing: Self.tileGap, alignment: .top)],
-                      alignment: .leading, spacing: 36) {
-                ForEach(items) { game in
-                    CoverTile(game: game, download: downloadStates[game.id],
-                              focused: focusedID == game.id, commands: commands)
-                        .id(game.id)
+    private var index: some View {
+        VStack(alignment: .leading, spacing: 32) {
+            HStack(alignment: .firstTextBaseline) {
+                InlineTabs(items: facets, selection: $facet, large: true, title: \.title) { item in
+                    games.filter(item.contains).count
                 }
+                Spacer()
+                Button(action: onAddApp) {
+                    Label("Add app", systemImage: "plus")
+                }
+                .buttonStyle(.textual)
             }
-        }
-    }
-
-    private var tableLayout: some View {
-        VStack(alignment: .leading, spacing: Space.xl) {
-            PageTitle(eyebrow: "Library", title: scope.title, count: scopeTotal)
-                .padding(.horizontal, Space.page)
-                .padding(.top, Space.xl)
-            LibraryTable(games: games, downloadStates: downloadStates, commands: commands)
-        }
-    }
-
-    @ViewBuilder private var emptyState: some View {
-        let needle = query.trimmingCharacters(in: .whitespaces)
-        if scopeTotal == 0 {
-            if scope == .custom {
-                EmptyState(title: "No apps added", message: "Add any Windows program to launch it from Mist.") {
-                    PrimaryButton(title: "Add App…", symbol: "plus", action: onAddApp)
-                }
-            } else if needsSignIn {
-                EmptyState(title: "No account connected", message: "Connect Steam or Epic to see your games.") {
-                    PrimaryButton(title: "Open Settings", action: onOpenSettings)
-                }
-            } else if scope == .installed {
-                EmptyState(title: "Nothing installed yet")
+            if filtered.isEmpty {
+                Text("Nothing here").textStyle(.heading, Theme.ash).padding(.vertical, 40)
             } else {
-                EmptyState(title: "No games yet")
+                GameIndex(games: filtered, sectioned: activeFacet == .all, featuredKey: featured?.routeKey,
+                          downloadStates: downloadStates, focusedID: focusedID, commands: commands) { game in
+                    featuredKey = game.routeKey
+                }
             }
-        } else if !needle.isEmpty {
-            EmptyState(title: "No results for \u{201C}\(needle)\u{201D}")
-        } else {
-            EmptyState(title: "Nothing matches this filter")
         }
+    }
+
+    private var results: some View {
+        VStack(alignment: .leading, spacing: 32) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text("\u{201C}\(needle)\u{201D}").textStyle(.page)
+                Text("\(filtered.count)").textStyle(.meta, Theme.ash)
+            }
+            if filtered.isEmpty {
+                Text("Nothing in your library matches.").textStyle(.body, Theme.ash)
+            } else {
+                GameIndex(games: filtered, sectioned: false, featuredKey: nil, downloadStates: downloadStates,
+                          focusedID: focusedID, commands: commands) { game in
+                    commands.open(game, .overview)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var empty: some View {
+        if scope == .custom {
+            EmptyMessage(title: "No apps yet", message: "Add any Windows program to launch it from Mist.") {
+                Button("Add app…", action: onAddApp).buttonStyle(.solidLarge)
+            }
+        } else if needsSignIn {
+            EmptyMessage(title: "Connect an account", message: "Sign in to Steam or Epic to see your games here.") {
+                Button("Open settings", action: onOpenSettings).buttonStyle(.solidLarge)
+            }
+        } else if scope == .installed {
+            EmptyMessage(title: "Nothing installed yet")
+        } else {
+            EmptyMessage(title: "No games yet")
+        }
+    }
+
+    private func eyebrow(for game: Game) -> String {
+        var parts = [game.sourceLabel]
+        if game.isFamilyShared { parts.append("Family shared") }
+        if game.antiCheat != .none { parts.append(game.antiCheat.rawValue) }
+        return parts.joined(separator: "  ·  ")
+    }
+
+    private func meta(for game: Game) -> [String] {
+        var parts: [String] = []
+        if let played = game.playtimeFormatted { parts.append("\(played) played") }
+        if game.isInstalled && game.hasKnownSize { parts.append(game.sizeFormatted) }
+        if let last = game.lastPlayedFormatted { parts.append("Last played \(last.lowercased())") }
+        if parts.isEmpty { parts.append(game.isInstalled ? "Installed" : "Not installed") }
+        return parts
     }
 }
 
-struct StatusLine: View {
-    let game: Game
-    let download: DownloadQueueItem?
-    var compact = false
+struct GameIndex: View {
+    let games: [Game]
+    let sectioned: Bool
+    let featuredKey: String?
+    let downloadStates: [String: DownloadQueueItem]
+    let focusedID: String?
+    let commands: GameCommands
+    let onSelect: (Game) -> Void
+
+    @State private var hovered: String?
+    @State private var pointer: CGPoint = .zero
+    @State private var width: CGFloat = 0
+
+    private var installed: [Game] { games.filter(\.isInstalled) }
+    private var rest: [Game] { games.filter { !$0.isInstalled } }
 
     var body: some View {
-        HStack(spacing: 6) {
-            if let tone {
-                StatusDot(color: tone, size: 5)
+        VStack(alignment: .leading, spacing: 0) {
+            IndexColumns()
+            if sectioned {
+                if !installed.isEmpty { group("Installed", installed) }
+                if !rest.isEmpty { group("Not installed", rest) }
+            } else {
+                Rule(color: Theme.ruleStrong)
+                rows(games)
             }
-            Text(text)
-                .textStyle(.data, Theme.textTertiary)
-                .lineLimit(1)
+        }
+        .readWidth(into: $width)
+        .coordinateSpace(name: "index")
+        .onContinuousHover(coordinateSpace: .named("index")) { phase in
+            switch phase {
+            case .active(let location): pointer = location
+            case .ended: hovered = nil
+            }
+        }
+        .overlay(alignment: .topLeading) { floatingCover }
+    }
+
+    private func group(_ title: String, _ items: [Game]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(title).textStyle(.label, Theme.ash)
+                Text("\(items.count)").textStyle(.meta, Theme.smoke)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 36)
+            .padding(.bottom, 10)
+            Rule(color: Theme.ruleStrong)
+            rows(items)
         }
     }
 
-    private var text: String {
-        if let download {
-            switch download.state {
-            case .queued: return "Queued"
-            case .downloading: return download.progress.map { "Installing \(Format.percent($0))" } ?? "Installing"
-            case .paused: return download.progress.map { "Paused \(Format.percent($0))" } ?? "Paused"
-            case .failed: return "Install failed"
-            case .done: break
-            }
+    private func rows(_ items: [Game]) -> some View {
+        ForEach(items) { game in
+            IndexRow(game: game,
+                     download: downloadStates[game.id],
+                     featured: game.routeKey == featuredKey,
+                     inverted: hovered == game.routeKey || focusedID == game.id,
+                     commands: commands,
+                     onHover: { inside in
+                         if inside { hovered = game.routeKey } else if hovered == game.routeKey { hovered = nil }
+                     },
+                     onSelect: { onSelect(game) })
+                .id(game.id)
         }
-        if game.isInstalled {
-            if compact { return "Installed" }
-            let parts = [game.hasKnownSize ? game.sizeFormatted : nil, game.playtimeFormatted].compactMap { $0 }
-            return parts.isEmpty ? "Installed" : parts.joined(separator: " · ")
-        }
-        if game.source == .custom { return "File missing" }
-        return game.isFamilyShared ? "Family shared" : "Not installed"
     }
 
-    private var tone: Color? {
-        if let download, download.state != .done {
-            return download.isFailed ? Theme.negative : Theme.signal
+    @ViewBuilder private var floatingCover: some View {
+        if let key = hovered, let game = games.first(where: { $0.routeKey == key }) {
+            let x = pointer.x + 220 > width ? pointer.x - 200 : pointer.x + 44
+            CoverArt(game: game)
+                .frame(width: 156, height: 234)
+                .clipShape(RoundedRectangle(cornerRadius: Radius.media, style: .continuous))
+                .rotationEffect(.degrees(-4))
+                .shadow(color: .black.opacity(0.6), radius: 30, y: 18)
+                .offset(x: x, y: pointer.y - 117)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+                .id(key)
         }
-        if game.isInstalled { return Theme.positive }
-        if game.source == .custom { return Theme.caution }
-        return nil
     }
 }
 
-struct CoverTile: View {
+private struct IndexColumns: View {
+    var body: some View {
+        HStack(spacing: 24) {
+            Text("Title").frame(maxWidth: .infinity, alignment: .leading)
+            Text("Source").frame(width: 80, alignment: .leading)
+            Text("Played").frame(width: 90, alignment: .trailing)
+            Text("Size").frame(width: 80, alignment: .trailing)
+            Text("Status").frame(width: 150, alignment: .leading)
+            Color.clear.frame(width: 100, height: 1)
+        }
+        .textStyle(.meta, Theme.smoke)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 4)
+    }
+}
+
+struct IndexRow: View {
     let game: Game
     let download: DownloadQueueItem?
-    let focused: Bool
+    let featured: Bool
+    let inverted: Bool
     let commands: GameCommands
-    @State private var hovering = false
+    let onHover: (Bool) -> Void
+    let onSelect: () -> Void
 
     private var activeDownload: DownloadQueueItem? {
         guard let download, download.state != .done else { return nil }
         return download
     }
 
+    private var titleColor: Color {
+        if inverted { return Theme.black }
+        return game.isInstalled || activeDownload != nil ? Theme.bone : Theme.ash
+    }
+
+    private var metaColor: Color { inverted ? Theme.black.opacity(0.62) : Theme.ash }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            poster
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(game.name)
-                        .textStyle(.headline)
-                        .lineLimit(1)
-                    if game.isNew {
-                        StatusDot(color: Theme.signal, size: 5)
-                            .help("New in your library")
-                    }
+        HStack(spacing: 24) {
+            HStack(spacing: 14) {
+                if featured {
+                    Rectangle()
+                        .fill(inverted ? Theme.black : Theme.bone)
+                        .frame(width: 3, height: 28)
                 }
-                StatusLine(game: game, download: download)
+                Text(game.name)
+                    .textStyle(.index, titleColor)
+                    .lineLimit(1)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(game.sourceLabel).textStyle(.meta, metaColor).frame(width: 80, alignment: .leading)
+            Text(game.playtimeFormatted ?? "").textStyle(.meta, metaColor).frame(width: 90, alignment: .trailing)
+            Text(game.isInstalled && game.hasKnownSize ? game.sizeFormatted : "")
+                .textStyle(.meta, metaColor)
+                .frame(width: 80, alignment: .trailing)
+            ZStack(alignment: .leading) { status }.frame(width: 150, alignment: .leading)
+            ZStack(alignment: .trailing) { Color.clear; action }.frame(width: 100, height: 32)
         }
+        .padding(.horizontal, 16)
+        .frame(height: Space.row)
+        .background(inverted ? Theme.bone : .clear)
+        .overlay(alignment: .bottom) { Rule() }
         .contentShape(Rectangle())
-        .onTapGesture { commands.open(game, .overview) }
-        .onHover { hovering = $0 }
+        .onHover(perform: onHover)
+        .onTapGesture(perform: onSelect)
         .contextMenu { GameMenuItems(game: game, commands: commands) }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
+        .animation(.easeOut(duration: 0.1), value: inverted)
     }
 
-    private var poster: some View {
-        Color.clear
-            .aspectRatio(2.0 / 3.0, contentMode: .fit)
-            .overlay { CoverArt(game: game, monogramSize: 24) }
-            .overlay(alignment: .topLeading) { badges.padding(Space.s) }
-            .overlay(alignment: .bottom) {
-                if let item = activeDownload, item.state == .downloading || item.state == .paused {
-                    ProgressBar(value: item.state == .downloading ? item.progress : (item.progress ?? 0), height: 3)
-                        .padding(.horizontal, Space.s)
-                        .padding(.bottom, Space.s)
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: Radius.media, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: Radius.media, style: .continuous)
-                    .strokeBorder(focused ? Theme.signal : hovering ? Theme.lineStrong : Theme.line, lineWidth: focused ? 2 : 1)
-            )
-            .overlay(alignment: .bottomTrailing) {
-                if hovering || focused {
-                    FloatingAction(game: game, download: activeDownload, commands: commands)
-                        .padding(10)
-                        .padding(.bottom, activeDownload == nil ? 0 : 10)
-                        .transition(.scale(scale: 0.85).combined(with: .opacity))
-                }
-            }
-            .animation(.easeOut(duration: 0.15), value: hovering)
-    }
-
-    private var badges: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if game.isFamilyShared { Tag(text: "Shared") }
-            if game.antiCheat != .none {
-                Tag(text: game.antiCheat.rawValue, color: game.hasLinuxEAC ? Theme.caution : Theme.negative)
-            }
-        }
-    }
-}
-
-struct FloatingAction: View {
-    let game: Game
-    let download: DownloadQueueItem?
-    let commands: GameCommands
-
-    var body: some View {
-        if let download {
-            GlassGroup(spacing: 6) {
-                HStack(spacing: 6) {
-                    switch download.state {
-                    case .downloading:
-                        orb("pause.fill", "Pause") { commands.pause(download.id) }
-                    case .paused:
-                        orb("play.fill", "Resume") { commands.resume(download.id) }
-                    case .failed:
-                        orb("arrow.clockwise", "Retry") { commands.retry(download.id) }
-                    case .queued, .done:
-                        EmptyView()
-                    }
-                    orb("xmark", "Cancel") { commands.cancel(download.id) }
+    @ViewBuilder private var status: some View {
+        let ink = inverted ? Theme.black : Theme.bone
+        if let item = activeDownload {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(DownloadText.status(item).components(separatedBy: "   ").first ?? "")
+                    .textStyle(.meta, item.isFailed ? Theme.alert : ink)
+                    .lineLimit(1)
+                if item.state == .downloading || item.state == .paused {
+                    ProgressLine(value: item.state == .downloading ? item.progress : (item.progress ?? 0), height: 2, tint: ink)
+                        .frame(width: 110)
                 }
             }
         } else if game.isInstalled {
-            orb("play.fill", commands.playTitle(for: game), signal: true) { commands.play(game) }
+            HStack(spacing: 8) {
+                Dot(color: ink)
+                Text("Ready").textStyle(.meta, ink)
+            }
         } else if game.source == .custom {
-            orb("folder", "Locate") { commands.locate(game) }
+            HStack(spacing: 8) {
+                Dot(color: Theme.warn)
+                Text("File missing").textStyle(.meta, inverted ? Theme.black : Theme.warn)
+            }
         } else {
-            orb("arrow.down", "Install") { commands.install(game) }
+            HStack(spacing: 8) {
+                Dot(filled: false, color: metaColor)
+                Text(game.isFamilyShared ? "Shared" : "Not installed").textStyle(.meta, metaColor)
+            }
         }
     }
 
-    private func orb(_ symbol: String, _ label: String, signal: Bool = false, action: @escaping () -> Void) -> some View {
+    @ViewBuilder private var action: some View {
+        if inverted {
+            if let item = activeDownload {
+                HStack(spacing: 0) {
+                    switch item.state {
+                    case .downloading:
+                        GlyphButton(symbol: "pause.fill", label: "Pause", tint: Theme.black) { commands.pause(item.id) }
+                    case .paused:
+                        GlyphButton(symbol: "play.fill", label: "Resume", tint: Theme.black) { commands.resume(item.id) }
+                    case .failed:
+                        GlyphButton(symbol: "arrow.clockwise", label: "Retry", tint: Theme.black) { commands.retry(item.id) }
+                    case .queued, .done:
+                        EmptyView()
+                    }
+                    GlyphButton(symbol: "xmark", label: "Cancel", tint: Theme.black) { commands.cancel(item.id) }
+                }
+            } else if game.isInstalled {
+                rowAction(commands.playTitle(for: game), symbol: "play.fill") { commands.play(game) }
+            } else if game.source == .custom {
+                rowAction("Locate", symbol: "folder") { commands.locate(game) }
+            } else {
+                rowAction("Install", symbol: "arrow.down") { commands.install(game) }
+            }
+        }
+    }
+
+    private func rowAction(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(signal ? Color.black : Theme.text)
-                .frame(width: 36, height: 36)
-                .contentShape(Circle())
+            HStack(spacing: 6) {
+                Image(systemName: symbol).font(.system(size: 10, weight: .bold))
+                Text(title).font(Typo.font(14, .bold)).tracking(-0.2)
+            }
+            .foregroundStyle(Theme.black)
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Theme.black, lineWidth: 1.5))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .glassSurface(in: Circle(), interactive: true, tint: signal ? Theme.signal : nil)
-        .help(label)
-        .accessibilityLabel(label)
-    }
-}
-
-struct LibraryTable: View {
-    let games: [Game]
-    let downloadStates: [String: DownloadQueueItem]
-    let commands: GameCommands
-
-    @State private var selection = Set<String>()
-    @State private var order: [KeyPathComparator<Game>] = [
-        KeyPathComparator(\Game.statusRank),
-        KeyPathComparator(\Game.name),
-    ]
-
-    private var rows: [Game] { games.sorted(using: order) }
-
-    var body: some View {
-        Table(rows, selection: $selection, sortOrder: $order) {
-            TableColumn("Name", value: \.name) { game in
-                HStack(spacing: Space.m) {
-                    MediaFrame(radius: Radius.tag) {
-                        CoverArt(game: game, monogramSize: 8)
-                    }
-                    .frame(width: 24, height: 36)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(game.name).textStyle(.headline).lineLimit(1)
-                        if game.isFamilyShared || game.antiCheat != .none {
-                            Text([game.isFamilyShared ? "Family shared" : nil,
-                                  game.antiCheat != .none ? game.antiCheat.rawValue : nil]
-                                .compactMap { $0 }.joined(separator: " · "))
-                                .textStyle(.data, Theme.textTertiary)
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
-            }
-            .width(min: 240, ideal: 360)
-
-            TableColumn("Status", value: \.statusRank) { game in
-                StatusLine(game: game, download: downloadStates[game.id], compact: true)
-            }
-            .width(min: 120, ideal: 150)
-
-            TableColumn("Played", value: \.playtimeMinutes) { game in
-                Text(game.playtimeFormatted ?? "").textStyle(.data, Theme.textSecondary)
-            }
-            .width(min: 70, ideal: 90)
-
-            TableColumn("Last Played", value: \.lastPlayedRank) { game in
-                Text(game.lastPlayedFormatted ?? "").textStyle(.data, Theme.textSecondary)
-            }
-            .width(min: 90, ideal: 110)
-
-            TableColumn("Size", value: \.sizeBytes) { game in
-                Text(game.isInstalled && game.hasKnownSize ? game.sizeFormatted : "").textStyle(.data, Theme.textSecondary)
-            }
-            .width(min: 70, ideal: 90)
-        }
-        .tableStyle(.inset)
-        .alternatingRowBackgrounds(.disabled)
-        .scrollContentBackground(.hidden)
-        .contextMenu(forSelectionType: String.self) { ids in
-            if let id = ids.first, let game = games.first(where: { $0.id == id }) {
-                GameMenuItems(game: game, commands: commands)
-            }
-        } primaryAction: { ids in
-            if let id = ids.first, let game = games.first(where: { $0.id == id }) {
-                commands.open(game, .overview)
-            }
-        }
-    }
-}
-
-struct PrimaryButton: View {
-    let title: String
-    var symbol: String? = nil
-    var large = false
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Group {
-                if let symbol {
-                    Label(title, systemImage: symbol)
-                } else {
-                    Text(title)
-                }
-            }
-            .font(.system(size: large ? 14 : 13, weight: .semibold))
-            .foregroundStyle(Color.black)
-            .padding(.horizontal, large ? Space.s : Space.xs)
-        }
-        .glassButton(prominent: true)
-        .tint(Theme.signal)
-        .controlSize(large ? .extraLarge : .large)
-        .buttonBorderShape(.roundedRectangle(radius: Radius.control))
-    }
-}
-
-struct SecondaryButton: View {
-    let title: String
-    var symbol: String? = nil
-    var large = false
-    var role: ButtonRole? = nil
-    let action: () -> Void
-
-    var body: some View {
-        Button(role: role, action: action) {
-            Group {
-                if let symbol {
-                    Label(title, systemImage: symbol)
-                } else {
-                    Text(title)
-                }
-            }
-            .font(.system(size: large ? 14 : 13, weight: .medium))
-            .foregroundStyle(role == .destructive ? Theme.negative : Theme.text)
-            .padding(.horizontal, large ? Space.s : Space.xs)
-        }
-        .glassButton()
-        .controlSize(large ? .extraLarge : .large)
-        .buttonBorderShape(.roundedRectangle(radius: Radius.control))
     }
 }

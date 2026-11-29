@@ -1,142 +1,104 @@
 import SwiftUI
 
 enum Theme {
-    static let canvas = Color(white: 0.0)
-    static let panel = Color(red: 0x0C / 255, green: 0x0C / 255, blue: 0x0D / 255)
-    static let raised = Color(red: 0x15 / 255, green: 0x15 / 255, blue: 0x17 / 255)
-    static let line = Color.white.opacity(0.08)
-    static let lineStrong = Color.white.opacity(0.14)
-
-    static let text = Color.white.opacity(0.95)
-    static let textSecondary = Color.white.opacity(0.62)
-    static let textTertiary = Color.white.opacity(0.40)
-    static let textQuaternary = Color.white.opacity(0.24)
-
-    static let signal = Color(red: 0xD4 / 255, green: 0xFF / 255, blue: 0x3A / 255)
-    static let positive = Color(red: 0x5B / 255, green: 0xD6 / 255, blue: 0x8A / 255)
-    static let caution = Color(red: 0xE8 / 255, green: 0xB0 / 255, blue: 0x4B / 255)
-    static let negative = Color(red: 0xF0 / 255, green: 0x62 / 255, blue: 0x5A / 255)
+    static let black = Color(white: 0)
+    static let ink = Color(red: 0x0E / 255, green: 0x0E / 255, blue: 0x0D / 255)
+    static let bone = Color(red: 0xED / 255, green: 0xEB / 255, blue: 0xE6 / 255)
+    static let ash = Color(red: 0x8E / 255, green: 0x8C / 255, blue: 0x87 / 255)
+    static let smoke = Color(red: 0x55 / 255, green: 0x53 / 255, blue: 0x4F / 255)
+    static let rule = Color(red: 0x22 / 255, green: 0x21 / 255, blue: 0x1F / 255)
+    static let ruleStrong = Color(red: 0x36 / 255, green: 0x35 / 255, blue: 0x32 / 255)
+    static let alert = Color(red: 0xE5 / 255, green: 0x54 / 255, blue: 0x4B / 255)
+    static let warn = Color(red: 0xD9 / 255, green: 0xA4 / 255, blue: 0x41 / 255)
 }
 
 enum Space {
-    static let xs: CGFloat = 4
-    static let s: CGFloat = 8
-    static let m: CGFloat = 12
-    static let l: CGFloat = 16
-    static let xl: CGFloat = 24
-    static let xxl: CGFloat = 32
-    static let section: CGFloat = 48
-    static let huge: CGFloat = 64
-
-    static let page: CGFloat = 32
-    static let capsuleClearance: CGFloat = 120
+    static let page: CGFloat = 48
+    static let row: CGFloat = 76
+    static let section: CGFloat = 56
+    static let topBar: CGFloat = 56
+    static let bottomClearance: CGFloat = 140
 }
 
 enum Radius {
-    static let tag: CGFloat = 3
-    static let media: CGFloat = 6
-    static let control: CGFloat = 8
-    static let floating: CGFloat = 14
+    static let control: CGFloat = 3
+    static let media: CGFloat = 4
+    static let floating: CGFloat = 6
+}
+
+enum Typo {
+    static let family = "Helvetica Neue"
+
+    static func font(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+        .custom(family, size: size).weight(weight)
+    }
 }
 
 enum TextStyle {
-    case display, title, heading, headline, body, callout, eyebrow, data, timer
+    case stage, page, index, heading, body, meta, label, button, timer
 
     var font: Font {
         switch self {
-        case .display: return .system(size: 44, weight: .bold)
-        case .title: return .system(size: 28, weight: .bold)
-        case .heading: return .system(size: 17, weight: .semibold)
-        case .headline: return .system(size: 13, weight: .semibold)
-        case .body: return .system(size: 13, weight: .regular)
-        case .callout: return .system(size: 12, weight: .regular)
-        case .eyebrow: return .system(size: 10.5, weight: .medium, design: .monospaced)
-        case .data: return .system(size: 11, weight: .regular, design: .monospaced)
-        case .timer: return .system(size: 56, weight: .light, design: .monospaced)
+        case .stage: return Typo.font(104, .bold)
+        case .page: return Typo.font(60, .bold)
+        case .index: return Typo.font(34, .medium)
+        case .heading: return Typo.font(22, .medium)
+        case .body: return Typo.font(15)
+        case .meta: return Typo.font(13).monospacedDigit()
+        case .label: return Typo.font(12, .medium)
+        case .button: return Typo.font(14, .medium)
+        case .timer: return Typo.font(96, .light).monospacedDigit()
         }
     }
 
     var tracking: CGFloat {
         switch self {
-        case .display: return -1.2
-        case .title: return -0.6
-        case .heading: return -0.2
-        case .eyebrow: return 0.8
-        case .timer: return -1
-        default: return 0
+        case .stage: return -4.6
+        case .page: return -2.4
+        case .index: return -1.2
+        case .heading: return -0.5
+        case .timer: return -3
+        case .body, .button: return -0.1
+        case .meta, .label: return 0
         }
     }
 }
 
 extension View {
-    func textStyle(_ style: TextStyle, _ color: Color = Theme.text) -> some View {
-        self
-            .font(style.font)
-            .tracking(style.tracking)
-            .foregroundStyle(color)
-            .textCase(style == .eyebrow ? .uppercase : nil)
+    func textStyle(_ style: TextStyle, _ color: Color = Theme.bone) -> some View {
+        self.font(style.font).tracking(style.tracking).foregroundStyle(color)
     }
 }
 
 enum GlassPreview {
     nonisolated(unsafe) static var fallback = false
-
-    static var isAvailable: Bool {
-        if #available(macOS 26.0, *) { return !fallback }
-        return false
-    }
 }
 
 extension View {
     @ViewBuilder
-    func glassSurface<S: Shape>(in shape: S, interactive: Bool = false, tint: Color? = nil) -> some View {
+    func glassSurface<S: Shape>(in shape: S, interactive: Bool = false) -> some View {
         if #available(macOS 26.0, *), !GlassPreview.fallback {
-            self.glassEffect(Self.makeGlass(interactive: interactive, tint: tint), in: shape)
+            self.glassEffect(interactive ? Glass.regular.tint(Color.black.opacity(0.35)).interactive() : Glass.regular.tint(Color.black.opacity(0.35)), in: shape)
         } else {
             self
                 .background(.ultraThinMaterial, in: shape)
-                .background(tint ?? .clear, in: shape)
-                .overlay(shape.stroke(Theme.lineStrong, lineWidth: 1))
+                .background(Color.black.opacity(0.35), in: shape)
+                .overlay(shape.stroke(Color.white.opacity(0.1), lineWidth: 1))
         }
     }
 
     @ViewBuilder
-    func glassButton(prominent: Bool = false) -> some View {
-        if #available(macOS 26.0, *), !GlassPreview.fallback {
-            if prominent {
-                self.buttonStyle(.glassProminent)
-            } else {
-                self.buttonStyle(.glass)
-            }
-        } else {
-            if prominent {
-                self.buttonStyle(.borderedProminent)
-            } else {
-                self.buttonStyle(.bordered)
-            }
-        }
-    }
-
-    @ViewBuilder
-    func extendsUnderSidebar() -> some View {
+    func extendsUnderChrome() -> some View {
         if #available(macOS 26.0, *) {
             self.backgroundExtensionEffect()
         } else {
             self
         }
     }
-
-    @available(macOS 26.0, *)
-    private static func makeGlass(interactive: Bool, tint: Color?) -> Glass {
-        var glass = Glass.regular
-        if let tint { glass = glass.tint(tint) }
-        if interactive { glass = glass.interactive() }
-        return glass
-    }
 }
 
 struct GlassGroup<Content: View>: View {
-    var spacing: CGFloat = Space.s
+    var spacing: CGFloat = 8
     @ViewBuilder var content: () -> Content
 
     var body: some View {
@@ -153,7 +115,7 @@ extension Game {
         switch source {
         case .steam: return "Steam"
         case .epic: return "Epic"
-        case .custom: return "Added manually"
+        case .custom: return "My Apps"
         }
     }
 
@@ -185,10 +147,6 @@ extension Game {
     var hasKnownSize: Bool { sizeBytes > 0 }
 
     var removalVerb: String { source == .custom ? "Remove" : "Uninstall" }
-
-    var statusRank: Int { isInstalled ? 0 : (source == .custom ? 1 : 2) }
-
-    var lastPlayedRank: Date { lastPlayed ?? .distantPast }
 
     var routeKey: String { "\(source.rawValue):\(id)" }
 }

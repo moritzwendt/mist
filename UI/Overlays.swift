@@ -15,112 +15,107 @@ struct OnboardingView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: Space.section) {
-                header
-                if engineReady { accounts } else { engine }
+            VStack(alignment: .leading, spacing: 56) {
+                VStack(alignment: .leading, spacing: 18) {
+                    Text("Mist").textStyle(.stage)
+                    Text(engineReady ? "Connect the stores you play on." : "Windows games on your Mac. One setup step first.")
+                        .textStyle(.heading, Theme.ash)
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    StepLine(number: 1, title: "Engine", state: engineReady ? "Ready" : (setup.isWorking ? "Downloading" : "About 200 MB"),
+                             done: engineReady, active: !engineReady)
+                    if !engineReady { engine.padding(.vertical, 28) }
+                    StepLine(number: 2, title: "Accounts", state: anyAccount ? "Connected" : "Steam or Epic",
+                             done: anyAccount, active: engineReady)
+                    if engineReady { accounts.padding(.vertical, 28) }
+                }
             }
-            .frame(width: 540, alignment: .leading)
-            .padding(.top, 96)
-            .padding(.bottom, Space.huge)
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: 860, alignment: .leading)
+            .padding(.horizontal, 72)
+            .padding(.top, 110)
+            .padding(.bottom, 80)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Theme.canvas)
-        .ignoresSafeArea(.container, edges: .top)
-    }
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: Space.l) {
-            HStack(spacing: Space.s) {
-                step(1, "Engine", active: !engineReady, done: engineReady)
-                step(2, "Accounts", active: engineReady, done: false)
-            }
-            Text(engineReady ? "Connect your games" : "Set up Mist")
-                .textStyle(.display)
-        }
-    }
-
-    private func step(_ number: Int, _ title: String, active: Bool, done: Bool) -> some View {
-        VStack(alignment: .leading, spacing: Space.s) {
-            Capsule()
-                .fill(active || done ? Theme.signal : Theme.lineStrong)
-                .frame(height: 2)
-            Text(String(format: "%02d  %@", number, title))
-                .textStyle(.eyebrow, active || done ? Theme.text : Theme.textTertiary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.black)
+        .overlay(alignment: .top) { WindowDragArea().frame(height: 32) }
     }
 
     private var engine: some View {
-        VStack(alignment: .leading, spacing: Space.xl) {
-            Text("Mist runs Windows games through Wine. The engine is downloaded once and takes about 200 MB.")
-                .textStyle(.body, Theme.textSecondary)
-                .lineSpacing(4)
-                .fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 18) {
+            Text("Mist runs Windows games through Wine. The engine is downloaded once.")
+                .textStyle(.body, Theme.ash)
             if setup.isWorking {
-                VStack(alignment: .leading, spacing: Space.s) {
-                    ProgressBar(value: setup.downloadProgress, height: 3)
+                VStack(alignment: .leading, spacing: 10) {
+                    ProgressLine(value: setup.downloadProgress, height: 3)
                     HStack {
-                        Text(setup.statusText).textStyle(.data, Theme.textSecondary).lineLimit(1)
+                        Text(setup.statusText).textStyle(.meta, Theme.ash).lineLimit(1)
                         Spacer()
                         if let progress = setup.downloadProgress {
-                            Text(Format.percent(progress)).textStyle(.data, Theme.textSecondary)
+                            Text(Format.percent(progress)).textStyle(.meta, Theme.bone)
                         }
                     }
                 }
+                .frame(maxWidth: 560)
             } else {
                 if let error = setup.errorText {
-                    Text(error)
-                        .textStyle(.callout, Theme.negative)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Text(error).textStyle(.meta, Theme.alert).fixedSize(horizontal: false, vertical: true)
                 }
-                PrimaryButton(title: setup.errorText == nil ? "Download Engine" : "Try Again",
-                              symbol: "arrow.down", large: true) {
+                Button {
                     setup.runFullSetup()
+                } label: {
+                    Label(setup.errorText == nil ? "Download engine" : "Try again", systemImage: "arrow.down")
                 }
+                .buttonStyle(.solidLarge)
             }
         }
     }
 
     private var accounts: some View {
-        VStack(alignment: .leading, spacing: Space.xl) {
-            VStack(alignment: .leading, spacing: Space.l) {
-                SectionRule(title: "Steam")
+        VStack(alignment: .leading, spacing: 36) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Steam").textStyle(.heading)
                 if steamAuth.isLoggedIn {
-                    ConnectedLine(name: steamAuth.accountName)
+                    Text("Connected as \(steamAuth.accountName)").textStyle(.body, Theme.ash)
                 } else {
                     SteamSignInPanel(auth: steamAuth)
                 }
             }
-            VStack(alignment: .leading, spacing: Space.l) {
-                SectionRule(title: "Epic")
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Epic").textStyle(.heading)
                 if processManager.epicLoggedIn {
-                    ConnectedLine(name: processManager.epicUsername)
+                    Text("Connected as \(processManager.epicUsername)").textStyle(.body, Theme.ash)
                 } else if connectingEpic {
                     EpicSignInPanel(processManager: processManager)
                 } else {
-                    SecondaryButton(title: "Connect Epic", action: { connectingEpic = true })
+                    Button("Connect Epic") { connectingEpic = true }.buttonStyle(.outline)
                 }
             }
-            HStack(spacing: Space.m) {
-                if anyAccount {
-                    PrimaryButton(title: "Continue", large: true, action: onFinish)
-                } else {
-                    SecondaryButton(title: "Skip for Now", large: true, action: onFinish)
-                }
-            }
-            .padding(.top, Space.l)
+            Button(anyAccount ? "Continue" : "Skip for now", action: onFinish)
+                .buttonStyle(MistButtonStyle(look: anyAccount ? .solid : .outline, large: true))
         }
     }
 }
 
-private struct ConnectedLine: View {
-    let name: String
+private struct StepLine: View {
+    let number: Int
+    let title: String
+    let state: String
+    let done: Bool
+    let active: Bool
 
     var body: some View {
-        HStack(spacing: Space.s) {
-            StatusDot(color: Theme.positive)
-            Text(name).textStyle(.headline)
-            Text("Connected").textStyle(.data, Theme.textTertiary)
+        VStack(spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 20) {
+                Text("\(number)").textStyle(.meta, Theme.smoke).frame(width: 20, alignment: .leading)
+                Text(title).textStyle(.index, active || done ? Theme.bone : Theme.smoke)
+                Spacer()
+                HStack(spacing: 8) {
+                    Dot(filled: done, color: done ? Theme.bone : Theme.ash)
+                    Text(state).textStyle(.meta, Theme.ash)
+                }
+            }
+            .frame(height: Space.row)
+            Rule(color: Theme.ruleStrong)
         }
     }
 }
@@ -136,93 +131,94 @@ struct SessionView: View {
     }
 
     var body: some View {
-        ZStack {
-            Theme.canvas
+        ZStack(alignment: .bottomLeading) {
+            Theme.black
             if let game = processManager.currentGame {
                 Color.clear
                     .overlay {
-                        RemoteImage(urls: game.heroCandidates) { CoverArt(game: game).blur(radius: 60) }
-                            .opacity(0.32)
+                        RemoteImage(urls: game.heroCandidates) { CoverArt(game: game).blur(radius: 70) }
+                            .opacity(0.38)
                     }
                     .clipped()
-                    .extendsUnderSidebar()
             }
-            LinearGradient(colors: [.black.opacity(0.4), .black.opacity(0.2), .black], startPoint: .top, endPoint: .bottom)
-            VStack(spacing: 0) {
-                Spacer(minLength: Space.huge)
+            LinearGradient(stops: [
+                .init(color: .black.opacity(0.9), location: 0),
+                .init(color: .black.opacity(0.4), location: 0.5),
+                .init(color: .black.opacity(0.2), location: 1),
+            ], startPoint: .leading, endPoint: .trailing)
+            LinearGradient(colors: [.clear, .black], startPoint: .center, endPoint: .bottom)
+            VStack(alignment: .leading, spacing: 0) {
+                Spacer()
                 if processManager.isRunning { running } else { ended }
-                Spacer(minLength: Space.huge)
-                log
+                log.padding(.top, 48)
             }
+            .padding(.horizontal, Space.page)
+            .padding(.bottom, 36)
         }
-        .ignoresSafeArea(.container, edges: .top)
     }
 
     private var running: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let elapsed = processManager.launchedAt.map { context.date.timeIntervalSince($0) } ?? 0
-            VStack(spacing: Space.l) {
-                HStack(spacing: Space.s) {
-                    StatusDot(color: Theme.positive)
-                    Eyebrow(text: elapsed < 2.5 ? "Launching" : "Running", color: Theme.textSecondary)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 10) {
+                    Dot()
+                    Text(elapsed < 2.5 ? "Starting" : "Playing now").textStyle(.meta, Theme.bone.opacity(0.8))
                 }
                 Text(processManager.currentGame?.name ?? "Game")
-                    .textStyle(.display)
-                    .multilineTextAlignment(.center)
+                    .textStyle(.stage)
                     .lineLimit(2)
-                Text(Format.clock(elapsed)).textStyle(.timer, Theme.textSecondary)
+                    .minimumScaleFactor(0.45)
+                    .padding(.top, 12)
+                Text(Format.clock(elapsed))
+                    .textStyle(.timer, Theme.bone.opacity(0.9))
+                    .padding(.top, 4)
                 if let game = processManager.currentGame {
-                    Text(rendererLabel(game)).textStyle(.data, Theme.textTertiary)
+                    Text(rendererLabel(game)).textStyle(.meta, Theme.ash).padding(.top, 6)
                 }
-                GlassGroup(spacing: Space.s) {
-                    HStack(spacing: Space.s) {
-                        SecondaryButton(title: "Stop", symbol: "stop.fill", large: true, role: .destructive) {
-                            processManager.stop()
-                        }
-                        SecondaryButton(title: "Back to Library", symbol: "arrow.down.right.and.arrow.up.left", large: true, action: onMinimize)
+                HStack(spacing: 10) {
+                    Button { processManager.stop() } label: {
+                        Label("Stop", systemImage: "stop.fill")
                     }
+                    .buttonStyle(.solidLarge)
+                    Button("Back to library", action: onMinimize).buttonStyle(.outlineLarge)
                 }
-                .padding(.top, Space.l)
+                .padding(.top, 30)
             }
-            .padding(.horizontal, Space.page)
         }
     }
 
     private var ended: some View {
         let duration = (processManager.endedAt ?? Date()).timeIntervalSince(processManager.launchedAt ?? Date())
-        var summary = "Played \(Format.clock(duration))"
+        var summary = "Played for \(Format.clock(duration))"
         if syncedAchievements > 0 {
-            summary += "  ·  \(syncedAchievements) achievement\(syncedAchievements == 1 ? "" : "s") synced"
+            summary += ", \(syncedAchievements) achievement\(syncedAchievements == 1 ? "" : "s") synced"
         }
-        return VStack(spacing: Space.l) {
-            Eyebrow(text: "Session ended", color: Theme.textSecondary)
+        return VStack(alignment: .leading, spacing: 0) {
+            Text("Session ended").textStyle(.meta, Theme.ash)
             Text(processManager.currentGame?.name ?? "Game")
-                .textStyle(.display)
-                .multilineTextAlignment(.center)
+                .textStyle(.stage)
                 .lineLimit(2)
-            Text(summary).textStyle(.data, Theme.textSecondary)
-            PrimaryButton(title: "Done", large: true, action: onMinimize)
-                .padding(.top, Space.l)
+                .minimumScaleFactor(0.45)
+                .padding(.top, 12)
+            Text(summary).textStyle(.heading, Theme.ash).padding(.top, 10)
+            Button("Done", action: onMinimize)
+                .buttonStyle(.solidLarge)
+                .padding(.top, 30)
         }
-        .padding(.horizontal, Space.page)
     }
 
     private var log: some View {
-        VStack(spacing: 0) {
-            Hairline()
+        VStack(alignment: .leading, spacing: 0) {
+            Rule(color: Theme.ruleStrong)
             Button {
                 withAnimation(.easeOut(duration: 0.18)) { showLog.toggle() }
             } label: {
-                HStack(spacing: Space.s) {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .bold))
-                        .rotationEffect(.degrees(showLog ? 90 : 0))
-                    Eyebrow(text: "Log", color: Theme.textSecondary)
+                HStack(spacing: 8) {
+                    Text(showLog ? "Hide log" : "Show log").textStyle(.meta, Theme.ash)
                     Spacer()
                 }
-                .foregroundStyle(Theme.textSecondary)
-                .padding(.horizontal, Space.page)
-                .frame(height: 40)
+                .frame(height: 36)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -230,20 +226,18 @@ struct SessionView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         Text(processManager.outputLog.isEmpty ? "Starting" : processManager.outputLog)
-                            .textStyle(.data, Theme.textSecondary)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(Theme.ash)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
-                            .padding(.horizontal, Space.page)
-                            .padding(.vertical, Space.m)
+                            .padding(.vertical, 10)
                             .id("end")
                     }
-                    .frame(height: 240)
-                    .background(Theme.panel)
+                    .frame(height: 200)
                     .onChange(of: processManager.outputLog) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
                 }
             }
         }
-        .background(Color.black.opacity(0.6))
     }
 }
 
@@ -269,47 +263,40 @@ struct CommandPalette: View {
 
     private var libraryHits: [Game] {
         guard !needle.isEmpty else { return [] }
-        return Array(games.filter { $0.name.localizedCaseInsensitiveContains(needle) }.prefix(6))
+        return Array(games.filter { $0.name.localizedCaseInsensitiveContains(needle) }.prefix(5))
     }
 
-    private var storeHits: [StoreSearchResult] { Array(storeResults.prefix(6)) }
+    private var storeHits: [StoreSearchResult] { Array(storeResults.prefix(5)) }
 
     private var hits: [Hit] { libraryHits.map { Hit.game($0) } + storeHits.map { Hit.store($0) } }
 
     var body: some View {
         ZStack(alignment: .top) {
-            Color.black.opacity(0.5)
+            Color.black.opacity(0.6)
                 .ignoresSafeArea()
                 .onTapGesture(perform: onClose)
-            panel
-                .padding(.top, 110)
+            panel.padding(.top, 120)
         }
     }
 
     private var panel: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: Space.m) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(Theme.textTertiary)
-                TextField("", text: $query, prompt: Text("Search your library and Steam").foregroundColor(Theme.textTertiary))
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 17, weight: .regular))
-                    .foregroundStyle(Theme.text)
-                    .focused($focused)
-                if searching { Spinner() }
-                Text("esc").textStyle(.data, Theme.textQuaternary)
-            }
-            .padding(.horizontal, Space.l + 2)
-            .frame(height: 58)
+        VStack(alignment: .leading, spacing: 0) {
+            TextField("", text: $query, prompt: Text("Find a game").foregroundColor(Theme.smoke))
+                .textFieldStyle(.plain)
+                .font(Typo.font(34, .medium))
+                .tracking(-1.2)
+                .foregroundStyle(Theme.bone)
+                .focused($focused)
+                .padding(.horizontal, 24)
+                .frame(height: 76)
             if !needle.isEmpty {
-                Hairline(color: Theme.lineStrong)
+                Rule(color: Theme.ruleStrong)
                 results
             }
         }
-        .frame(width: 640)
-        .glassSurface(in: RoundedRectangle(cornerRadius: Radius.floating, style: .continuous), tint: Color.black.opacity(0.45))
-        .shadow(color: .black.opacity(0.5), radius: 40, y: 20)
+        .frame(width: 700)
+        .glassSurface(in: RoundedRectangle(cornerRadius: Radius.floating, style: .continuous))
+        .shadow(color: .black.opacity(0.6), radius: 50, y: 24)
         .onAppear { focused = true }
         .onChange(of: query) { _, value in
             cursor = 0
@@ -339,44 +326,42 @@ struct CommandPalette: View {
 
     @ViewBuilder private var results: some View {
         if hits.isEmpty && !searching {
-            Text("No results")
-                .textStyle(.callout, Theme.textTertiary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, Space.xl)
+            Text("No matches").textStyle(.body, Theme.ash).padding(24)
         } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: Space.m) {
-                    if !libraryHits.isEmpty {
-                        group("Library") {
-                            ForEach(Array(libraryHits.enumerated()), id: \.element.id) { index, game in
-                                PaletteRow(title: game.name, detail: game.isInstalled ? "Installed" : game.sourceLabel,
-                                           highlighted: index == cursor) { activate(.game(game)) }
-                            }
-                        }
-                    }
-                    if !storeHits.isEmpty {
-                        group("Steam Store") {
-                            ForEach(Array(storeHits.enumerated()), id: \.element.id) { index, item in
-                                PaletteRow(title: item.name, detail: item.priceLabel,
-                                           highlighted: libraryHits.count + index == cursor) { activate(.store(item)) }
-                            }
-                        }
+            VStack(alignment: .leading, spacing: 0) {
+                if !libraryHits.isEmpty {
+                    group("In your library")
+                    ForEach(Array(libraryHits.enumerated()), id: \.element.id) { index, game in
+                        PaletteRow(title: game.name, detail: game.isInstalled ? "Ready" : game.sourceLabel,
+                                   highlighted: index == cursor) { activate(.game(game)) }
                     }
                 }
-                .padding(Space.s)
+                if !storeHits.isEmpty {
+                    group("On Steam")
+                    ForEach(Array(storeHits.enumerated()), id: \.element.id) { index, item in
+                        PaletteRow(title: item.name, detail: item.priceLabel,
+                                   highlighted: libraryHits.count + index == cursor) { activate(.store(item)) }
+                    }
+                }
+                if searching && storeHits.isEmpty {
+                    HStack(spacing: 8) {
+                        Spinner()
+                        Text("Searching Steam").textStyle(.meta, Theme.ash)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 14)
+                }
             }
-            .frame(maxHeight: 380)
-            .fixedSize(horizontal: false, vertical: true)
+            .padding(.bottom, 10)
         }
     }
 
-    private func group<Rows: View>(_ title: String, @ViewBuilder rows: () -> Rows) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Eyebrow(text: title)
-                .padding(.horizontal, Space.m)
-                .padding(.vertical, 6)
-            rows()
-        }
+    private func group(_ title: String) -> some View {
+        Text(title)
+            .textStyle(.label, Theme.ash)
+            .padding(.horizontal, 24)
+            .padding(.top, 16)
+            .padding(.bottom, 6)
     }
 
     private func activate(_ hit: Hit) {
@@ -415,19 +400,22 @@ private struct PaletteRow: View {
     let action: () -> Void
     @State private var hovering = false
 
+    private var inverted: Bool { highlighted || hovering }
+
     var body: some View {
         Button(action: action) {
-            HStack(spacing: Space.m) {
-                Text(title).textStyle(.body).lineLimit(1)
-                Spacer(minLength: Space.m)
-                Text(detail).textStyle(.data, Theme.textTertiary)
+            HStack(spacing: 16) {
+                Text(title)
+                    .font(Typo.font(20, .medium))
+                    .tracking(-0.5)
+                    .foregroundStyle(inverted ? Theme.black : Theme.bone)
+                    .lineLimit(1)
+                Spacer(minLength: 16)
+                Text(detail).textStyle(.meta, inverted ? Theme.black.opacity(0.65) : Theme.ash)
             }
-            .padding(.horizontal, Space.m)
-            .frame(height: 34)
-            .background(
-                RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
-                    .fill(Color.white.opacity(highlighted ? 0.12 : hovering ? 0.06 : 0))
-            )
+            .padding(.horizontal, 24)
+            .frame(height: 48)
+            .background(inverted ? Theme.bone : .clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -450,34 +438,31 @@ struct WebSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: Space.s) {
-                GlassGroup(spacing: 4) {
-                    HStack(spacing: 4) {
-                        GlyphButton(symbol: "chevron.left", label: "Back") { browser.view?.goBack() }
-                            .disabled(!browser.canGoBack)
-                        GlyphButton(symbol: "chevron.right", label: "Forward") { browser.view?.goForward() }
-                            .disabled(!browser.canGoForward)
-                        GlyphButton(symbol: "arrow.clockwise", label: "Reload") { browser.view?.reload() }
-                    }
-                }
+            HStack(spacing: 4) {
+                GlyphButton(symbol: "chevron.left", label: "Back") { browser.view?.goBack() }
+                    .disabled(!browser.canGoBack)
+                GlyphButton(symbol: "chevron.right", label: "Forward") { browser.view?.goForward() }
+                    .disabled(!browser.canGoForward)
+                GlyphButton(symbol: "arrow.clockwise", label: "Reload") { browser.view?.reload() }
                 Text(browser.title.isEmpty ? (url.host ?? "") : browser.title)
-                    .textStyle(.callout, Theme.textSecondary)
+                    .textStyle(.meta, Theme.ash)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity)
                 if browser.loading { Spinner() }
-                GlyphButton(symbol: "safari", label: "Open in Browser") {
-                    NSWorkspace.shared.open(browser.view?.url ?? url)
-                }
+                Button("Open in browser") { NSWorkspace.shared.open(browser.view?.url ?? url) }
+                    .buttonStyle(.textual)
+                    .padding(.horizontal, 10)
                 Button("Done") { dismiss() }
+                    .buttonStyle(.solid)
                     .keyboardShortcut(.cancelAction)
             }
-            .padding(.horizontal, Space.m)
-            .frame(height: 48)
-            Hairline()
+            .padding(.horizontal, 12)
+            .frame(height: 52)
+            Rule(color: Theme.ruleStrong)
             WebViewBridge(url: url, state: browser)
         }
-        .frame(width: 1040, height: 720)
-        .background(Theme.canvas)
+        .frame(width: 1080, height: 740)
+        .background(Theme.black)
     }
 }
 
@@ -540,41 +525,29 @@ struct NameAppSheet: View {
     private var trimmedName: String { name.trimmingCharacters(in: .whitespaces) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Form {
-                Section {
-                    if !relocating {
-                        TextField("Name", text: $name)
-                            .onSubmit(save)
-                    }
-                    LabeledContent("File") {
-                        Text(pick.path)
-                            .textStyle(.data, Theme.textSecondary)
-                            .lineLimit(2)
-                            .truncationMode(.middle)
-                    }
-                } header: {
-                    Text(relocating ? "Update Location" : "Add App")
-                        .textStyle(.heading)
-                }
+        VStack(alignment: .leading, spacing: 22) {
+            Text(relocating ? "New location" : "Add app").textStyle(.page)
+            if !relocating {
+                Field(placeholder: "Name", text: $name, onSubmit: save)
             }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
-            HStack(spacing: Space.s) {
+            Text(pick.path)
+                .textStyle(.meta, Theme.ash)
+                .lineLimit(2)
+                .truncationMode(.middle)
+            HStack(spacing: 10) {
                 Spacer()
                 Button("Cancel", action: onCancel)
+                    .buttonStyle(.outline)
                     .keyboardShortcut(.cancelAction)
                 Button(relocating ? "Update" : "Add", action: save)
+                    .buttonStyle(.solid)
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
                     .disabled(!relocating && trimmedName.isEmpty)
             }
-            .padding(.horizontal, Space.xl)
-            .padding(.bottom, Space.xl)
         }
-        .frame(width: 440)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(Theme.panel)
+        .padding(32)
+        .frame(width: 480)
+        .background(Theme.ink)
     }
 
     private func save() {
