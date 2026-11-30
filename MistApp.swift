@@ -4362,7 +4362,7 @@ final class UpdateManager: ObservableObject {
         didSet { UserDefaults.standard.set(autoCheck, forKey: "autoCheckUpdates") }
     }
 
-    static let repo = "98przem/mist"
+    static let repo = "moritzwendt/mist"
     var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
     }
@@ -4395,6 +4395,10 @@ final class UpdateManager: ObservableObject {
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
+            if (resp as? HTTPURLResponse)?.statusCode == 404 {
+                state = .upToDate
+                return
+            }
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
                 throw NSError(domain: "update", code: (resp as? HTTPURLResponse)?.statusCode ?? 0)
             }
