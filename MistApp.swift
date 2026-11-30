@@ -4342,7 +4342,7 @@ final class UpdateManager: ObservableObject {
         case idle
         case checking
         case upToDate
-        case available(version: String, notes: String, zipURL: URL)
+        case available(version: String, notes: String, zipURL: URL, sha256: String)
         case downloading(Double)
         case readyToRelaunch
         case failed(String)
@@ -4370,7 +4370,14 @@ final class UpdateManager: ObservableObject {
         let tag_name: String
         let body: String?
         let assets: [Asset]
-        struct Asset: Decodable { let name: String; let browser_download_url: String }
+        struct Asset: Decodable { let name: String; let browser_download_url: String; let digest: String? }
+    }
+
+    static func sha256(fromDigest digest: String?) -> String? {
+        guard let digest, digest.hasPrefix("sha256:") else { return nil }
+        let hex = digest.dropFirst("sha256:".count).lowercased()
+        guard hex.count == 64, hex.allSatisfy({ "0123456789abcdef".contains($0) }) else { return nil }
+        return hex
     }
 
     func checkOnLaunchIfEnabled() {
@@ -4395,13 +4402,17 @@ final class UpdateManager: ObservableObject {
             }
             let release = try JSONDecoder().decode(Release.self, from: data)
             let latest = release.tag_name.hasPrefix("v") ? String(release.tag_name.dropFirst()) : release.tag_name
-            guard Self.isNewer(latest, than: currentVersion),
-                  let zip = release.assets.first(where: { $0.name.hasSuffix(".zip") }),
-                  let zipURL = URL(string: zip.browser_download_url) else {
+            guard Self.isNewer(latest, than: currentVersion) else {
                 state = .upToDate
                 return
             }
-            state = .available(version: latest, notes: release.body ?? "", zipURL: zipURL)
+            guard let zip = release.assets.first(where: { $0.name == "Mist.zip" }),
+                  let zipURL = URL(string: zip.browser_download_url), zipURL.scheme == "https",
+                  let sha256 = Self.sha256(fromDigest: zip.digest) else {
+                state = userInitiated ? .failed("Version \(latest) has no verifiable download") : .idle
+                return
+            }
+            state = .available(version: latest, notes: release.body ?? "", zipURL: zipURL, sha256: sha256)
         } catch {
             // A silent auto-check that fails shouldn't nag; only a manual check reports.
             state = userInitiated ? .failed("Couldn't check for updates: \(error.localizedDescription)") : .idle
@@ -4420,12 +4431,12 @@ final class UpdateManager: ObservableObject {
         return false
     }
 
-    func downloadAndInstall(version: String, zipURL: URL) {
+    func downloadAndInstall(version: String, zipURL: URL, sha256: String) {
         state = .downloading(0)
         Task {
+            let tmp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("mist-update-\(UUID().uuidString)")
             do {
-                let tmp = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("mist-update-\(UUID().uuidString)")
                 try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
                 let zipDest = tmp.appendingPathComponent("Mist.zip")
 
@@ -4440,6 +4451,11 @@ final class UpdateManager: ObservableObject {
                     Task { @MainActor in self?.state = .downloading(progress) }
                 }
                 try await downloader.download(zipURL, to: zipDest)
+
+                guard try FileDigest.sha256(of: zipDest) == sha256 else {
+                    throw NSError(domain: "update", code: -2,
+                                  userInfo: [NSLocalizedDescriptionKey: "The download didn't match its checksum"])
+                }
 
                 // Unzip and locate the new Mist.app.
                 try Self.run("/usr/bin/ditto", ["-xk", zipDest.path, tmp.path])
@@ -4456,6 +4472,7 @@ final class UpdateManager: ObservableObject {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 await MainActor.run { NSApp.terminate(nil) }
             } catch {
+                try? FileManager.default.removeItem(at: tmp)
                 await MainActor.run { self.state = .failed("Update failed: \(error.localizedDescription)") }
             }
         }

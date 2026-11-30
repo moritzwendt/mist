@@ -107,7 +107,7 @@ struct SettingsPage: View {
                 }
                 group("Updates") {
                     LineRow(title: "Mist \(updater.currentVersion)", value: updateStatus) { updateAction }
-                    if case .available(let version, let notes, _) = updater.state, !notes.isEmpty {
+                    if case .available(let version, let notes, _, _) = updater.state, !notes.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("What's new in \(version)").textStyle(.label, Theme.ash)
                             Text(notes).textStyle(.body, Theme.ash).textSelection(.enabled)
@@ -231,7 +231,7 @@ struct SettingsPage: View {
         case .idle: return "Not checked yet"
         case .checking: return "Checking"
         case .upToDate: return "Up to date"
-        case .available(let version, _, _): return "Version \(version) is available"
+        case .available(let version, _, _, _): return "Version \(version) is available"
         case .downloading(let fraction): return "Downloading \(Format.percent(fraction))"
         case .readyToRelaunch: return "Installing"
         case .failed(let message): return message
@@ -244,8 +244,8 @@ struct SettingsPage: View {
             Spinner()
         case .downloading(let fraction):
             ProgressLine(value: fraction, height: 2).frame(width: 140)
-        case .available(let version, _, let zipURL):
-            Button("Install and relaunch") { updater.downloadAndInstall(version: version, zipURL: zipURL) }.buttonStyle(.solid)
+        case .available(let version, _, let zipURL, let sha256):
+            Button("Install and relaunch") { updater.downloadAndInstall(version: version, zipURL: zipURL, sha256: sha256) }.buttonStyle(.solid)
         default:
             Button("Check now") { Task { await updater.check(userInitiated: true) } }.buttonStyle(.outline)
         }
