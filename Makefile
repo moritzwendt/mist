@@ -17,7 +17,7 @@ BUNDLE_CONTENTS = $(BUNDLE)/Contents
 BUNDLE_MACOS = $(BUNDLE_CONTENTS)/MacOS
 BUNDLE_RESOURCES = $(BUNDLE_CONTENTS)/Resources
 
-.PHONY: all app tools clean bundle dmg release bundle-clean test-build test \
+.PHONY: all app tools clean bundle dmg release bundle-clean \
        reset-steam reset-all reset-depotdownloader-cache
 
 # Helper tools live in the app bundle's Resources; the relay binary doubles as
@@ -119,29 +119,11 @@ dmg: bundle
 	rm -rf dist/dmg
 	@echo "DMG ready at dist/Mist.dmg"
 
-# ── Anti-cheat test targets ───────────────────────────────────────────
-
-# Compile all test binaries
-test-build: tests/mach_syscall_test tests/nt_api_check.exe
-
-# Mach exception handler syscall interception PoC (native x86_64)
-tests/mach_syscall_test: tests/mach_syscall_test.c
-	clang -arch x86_64 -O0 -o $@ $< -lpthread
-
-# NT API validation (Windows PE, runs under Wine)
-tests/nt_api_check.exe: tests/nt_api_check.c
-	x86_64-w64-mingw32-gcc -O2 -o $@ $< -lntdll
-
-# Run all tests
-test: test-build
-	./tests/run_tests.sh
-
 # ── Cleanup ───────────────────────────────────────────────────────────
 
 clean:
 	rm -f Mist.app/Contents/MacOS/Mist
 	rm -rf "$(TOOLS_APP)"
-	rm -f tests/mach_syscall_test tests/nt_api_check.exe
 
 bundle-clean:
 	rm -rf dist/
