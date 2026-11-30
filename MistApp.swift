@@ -137,6 +137,20 @@ enum GameActions {
     }
 }
 
+enum FileDigest {
+    static func sha256(of url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let data = handle.readData(ofLength: 8 * 1024 * 1024)
+            if data.isEmpty { break }
+            hasher.update(data: data)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 // MARK: - Mist Environment (native Wine paths + env — no shell scripts)
 
 enum MistEnv {
@@ -322,7 +336,7 @@ final class SetupManager: NSObject, ObservableObject, URLSessionDownloadDelegate
         defer { try? FileManager.default.removeItem(at: tarball) }
 
         await setStatus("Verifying checksum…", progress: nil)
-        let hash = try sha256(of: tarball)
+        let hash = try FileDigest.sha256(of: tarball)
         guard hash == Self.engineSHA256 else {
             throw SetupError(message: "The Wine download failed checksum verification. Try again.")
         }
@@ -361,7 +375,7 @@ final class SetupManager: NSObject, ObservableObject, URLSessionDownloadDelegate
         defer { try? FileManager.default.removeItem(at: tarball) }
 
         await setStatus("Verifying checksum…", progress: nil)
-        let hash = try sha256(of: tarball)
+        let hash = try FileDigest.sha256(of: tarball)
         guard hash == Self.runtimeLibsSHA256 else {
             throw SetupError(message: "The runtime libraries download failed checksum verification. Try again.")
         }
@@ -414,18 +428,6 @@ final class SetupManager: NSObject, ObservableObject, URLSessionDownloadDelegate
             self.statusText = text
             self.downloadProgress = progress
         }
-    }
-
-    private func sha256(of url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while true {
-            let data = handle.readData(ofLength: 8 * 1024 * 1024)
-            if data.isEmpty { break }
-            hasher.update(data: data)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     // ── Download with progress (URLSession delegate) ──────────────────
@@ -2076,7 +2078,7 @@ enum DepotDownloaderManager {
         defer { try? fm.removeItem(at: zipPath) }
 
         progress("Verifying checksum…")
-        guard try sha256Hex(of: zipPath) == sha256 else {
+        guard try FileDigest.sha256(of: zipPath) == sha256 else {
             throw SteamAuthError(message: "DepotDownloader download failed checksum verification. Try again.")
         }
 
@@ -2098,17 +2100,6 @@ enum DepotDownloaderManager {
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: installPath.path)
     }
 
-    private static func sha256Hex(of url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while true {
-            let data = handle.readData(ofLength: 8 * 1024 * 1024)
-            if data.isEmpty { break }
-            hasher.update(data: data)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
 }
 
 private struct MistInstalledGame: Codable {
