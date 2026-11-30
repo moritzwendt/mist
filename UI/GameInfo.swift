@@ -1,5 +1,12 @@
 import Foundation
 
+extension URL {
+    var isWebLink: Bool {
+        guard let scheme = scheme?.lowercased(), host?.isEmpty == false else { return false }
+        return scheme == "https" || scheme == "http"
+    }
+}
+
 extension KeyedDecodingContainer {
     func lenient<T: Decodable>(_ type: T.Type, _ key: Key) -> T? {
         (try? decodeIfPresent(type, forKey: key)) ?? nil
@@ -719,7 +726,7 @@ enum NewsText {
                   let match = regex.firstMatch(in: contents, range: NSRange(location: 0, length: (contents as NSString).length)) else { continue }
             let value = (contents as NSString).substring(with: match.range(at: 1))
             let full = index == 0 ? "https://clan.akamai.steamstatic.com/images" + (value.hasPrefix("/") ? value : "/" + value) : value
-            if let url = URL(string: full) { return url }
+            if let url = URL(string: full), url.isWebLink { return url }
         }
         return nil
     }

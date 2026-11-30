@@ -327,7 +327,7 @@ struct GameDetailPage: View {
         self.commands = commands
         self.onInstallWorkshop = onInstallWorkshop
         self.onOpenSettings = onOpenSettings
-        self.onOpenURL = onOpenURL
+        self.onOpenURL = { url in if url.isWebLink { onOpenURL(url) } }
         _mediaOpen = mediaOpen
         _tab = State(initialValue: initialTab)
     }
